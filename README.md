@@ -1,5 +1,7 @@
 # Sandbox 3D (Godot 4)
 
+> This repo also holds **PITBORN**, a separate Godot project in [`pitborn/`](pitborn/README.md) with its own Windows build.
+
 A third-person block-building sandbox. Everything is built from primitive
 meshes and small shaders, so there are no external assets to go missing.
 

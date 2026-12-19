@@ -1,0 +1,1027 @@
+extends Node2D
+## PITBORN first playable slice: one pit, the larva's four actions,
+## two ant types, the bird hazard, waves 1-3 and the perk draft.
+## Everything is drawn with primitives in _draw(), no assets needed.
+
+const Pit = preload("res://scripts/pit.gd")
+const Bug = preload("res://scripts/bug.gd")
+const Perks = preload("res://scripts/perks.gd")
+const Hud = preload("res://scripts/hud.gd")
+
+# --- Tuning -------------------------------------------------------------
+const MAX_HP := 5
+const HEAT_CAP := 3.0
+const HEAT_DRAIN := 1.25
+const OVERHEAT_LOCK := 1.5
+const HUNKER_TIME := 1.5
+const HUNKER_COOLDOWN := 0.5
+const HOLD_TIME := 0.18
+const HOLD_SLOP := 30.0
+const SNAP_COOLDOWN := 0.4
+const SWIPE_DIST := 50.0
+const SWIPE_TIME := 0.4
+const DOUBLE_TAP := 0.32
+const FLICK_TRAVEL := 0.22
+const DUST_FLICK := 2.2
+const DUST_PLUME := 3.5
+const DUST_DRAG := 1.2
+const BIRD_WARN := 1.6
+const BIRD_COOLDOWN := 6.0
+const ALARM_DELAY := 10.0
+const DRAG_RATE_SUGAR := 0.55
+const DRAG_RATE_CARPENTER := 0.32
+const DRAG_STEER_BONUS := 1.8
+const DRAG_STEER_WRONG := 0.25
+const DRAG_BREAK_RATE := 0.5
+const SURVIVAL_BONUS := 5
+const BAR_GOALS := [40, 80, 120, 160, 200]
+
+const WAVES := [
+	{"sugar": 5, "carpenter": 0, "birds": 0, "gap": 2.6,
+		"tip": "Feel the ripples. Swipe up to flick sand at an ant on the slope. When it slides to the bottom, press and hold to clamp, then drag down and steer to the arrow's side."},
+	{"sugar": 6, "carpenter": 2, "birds": 1, "gap": 2.3,
+		"tip": "Carpenter Ants need 2 quick flicks. A bird pecks only if dust is up: stop flicking or double-tap to hide."},
+	{"sugar": 6, "carpenter": 4, "birds": 2, "gap": 2.0,
+		"tip": "A scout that escapes comes back with 3 soldiers."},
+]
+
+enum Phase { BANNER, PLAY, DRAFT, OVER }
+
+# --- Run state ----------------------------------------------------------
+var phase: int = Phase.BANNER
+var banner_timer: float = 0.0
+var wave_index: int = 0
+var wave_time: float = 0.0
+var spawn_queue: Array = []
+var alarms: Array = []
+var alarm_used: bool = false
+var bugs: Array = []
+var hp: int = MAX_HP
+var heat: float = 0.0
+var overheat_timer: float = 0.0
+var hunker_timer: float = 0.0
+var hunker_cooldown: float = 0.0
+var hunker_amount: float = 0.0
+var snap_timer: float = 0.0
+var mandible_open: float = 1.0
+var flick_count: int = 0
+var pending_hits: Array = []
+var bar_value: float = 0.0
+var bar_goal_index: int = 0
+var chitin: int = 0
+var eaten_count: int = 0
+var escaped_count: int = 0
+var perks_taken: Array = []
+var time: float = 0.0
+
+# --- Effects ------------------------------------------------------------
+var dust: Array = []
+var ripples: Array = []
+var grains: Array = []
+var popups: Array = []
+var bird: Dictionary = {}
+var bird_cooldown: float = 0.0
+var shake: float = 0.0
+var antenna_glow: float = 0.0
+var damage_flash: float = 0.0
+var pebbles: Array = []
+var roots: Array = []
+var tufts: Array = []
+var pit_poly: PackedVector2Array
+
+# --- Clamp and drag -----------------------------------------------------
+var clamped = null
+var drag_progress: float = 0.0
+var drag_break: float = 0.0
+var drag_side: int = 1
+var drag_flip_timer: float = 0.0
+var drag_dust_timer: float = 0.0
+
+# --- Pointer ------------------------------------------------------------
+var pointer_down: bool = false
+var press_pos: Vector2 = Vector2.ZERO
+var cur_pos: Vector2 = Vector2.ZERO
+var press_time: float = 0.0
+var gesture_used: bool = false
+var last_tap_time: float = -10.0
+
+var hud
+
+
+func _ready() -> void:
+	randomize()
+	pit_poly = Pit.pit_polygon()
+	_make_decor()
+	hud = Hud.new()
+	add_child(hud)
+	hud.perk_chosen.connect(_on_perk_chosen)
+	hud.restart_pressed.connect(_on_restart)
+	_start_wave(0)
+
+
+func _make_decor() -> void:
+	for i in 22:
+		var p := Vector2(randf_range(10.0, Pit.W - 10.0), randf_range(Pit.SURFACE_Y + 40.0, Pit.H - 120.0))
+		if Geometry2D.is_point_in_polygon(p, pit_poly):
+			continue
+		pebbles.append({"p": p, "r": randf_range(5.0, 15.0), "c": Color(0.35, 0.31, 0.27).lerp(Color(0.5, 0.46, 0.4), randf())})
+	for i in 4:
+		var x: float = [40.0, 150.0, 560.0, 690.0][i] + randf_range(-20.0, 20.0)
+		var pts := PackedVector2Array()
+		var y: float = Pit.SURFACE_Y
+		var px := x
+		for k in 9:
+			pts.append(Vector2(px, y))
+			y += randf_range(40.0, 75.0)
+			px += randf_range(-22.0, 22.0)
+		roots.append(pts)
+	var tx := 0.0
+	while tx < Pit.W:
+		if tx < Pit.RIM_L.x - 6.0 or tx > Pit.RIM_R.x + 6.0:
+			tufts.append(Vector2(tx, randf_range(10.0, 24.0)))
+		tx += randf_range(7.0, 14.0)
+
+
+# ======================================================================
+# Waves
+# ======================================================================
+
+func _start_wave(i: int) -> void:
+	wave_index = i
+	phase = Phase.BANNER
+	var w: Dictionary = WAVES[i]
+	banner_timer = 4.5 if i == 0 else 3.5
+	hud.show_banner("Wave %d" % (i + 1), String(w["tip"]))
+	spawn_queue.clear()
+	alarms.clear()
+	alarm_used = false
+	wave_time = 0.0
+	var kinds: Array = []
+	for n in int(w["sugar"]):
+		kinds.append(Bug.Kind.SUGAR)
+	for n in int(w["carpenter"]):
+		kinds.append(Bug.Kind.CARPENTER)
+	kinds.shuffle()
+	if i == 0 and kinds.size() > 0:
+		kinds[0] = Bug.Kind.SUGAR
+	var at: float = 1.0
+	for k in kinds:
+		spawn_queue.append({"at": at, "kind": k, "side": -1 if randf() < 0.5 else 1, "bird": false, "alarm": false})
+		at += float(w["gap"]) * randf_range(0.8, 1.25)
+	for n in int(w["birds"]):
+		spawn_queue.append({"at": randf_range(6.0, maxf(at, 8.0)), "bird": true})
+	_sort_queue()
+
+
+func _sort_queue() -> void:
+	spawn_queue.sort_custom(func(a, b) -> bool: return float(a["at"]) < float(b["at"]))
+
+
+func _wave_done() -> bool:
+	return spawn_queue.is_empty() and alarms.is_empty() and bugs.is_empty() and bird.is_empty() and clamped == null
+
+
+func _finish(won: bool) -> void:
+	phase = Phase.OVER
+	if clamped != null:
+		clamped = null
+	var names: Array = []
+	for id in perks_taken:
+		names.append(Perks.perk_name(String(id)))
+	var perk_text := "none"
+	if names.size() > 0:
+		perk_text = ", ".join(PackedStringArray(names))
+	var body := "Bugs eaten: %d\nEscaped: %d\nChitin: %d\nWaves cleared: %d of %d\nPerks: %s" % [
+		eaten_count, escaped_count, chitin, wave_index + (1 if won else 0), WAVES.size(), perk_text]
+	hud.show_results("Slice cleared!" if won else "Eaten by the bird", body)
+	_vibrate(120)
+
+
+func _on_restart() -> void:
+	get_tree().reload_current_scene()
+
+
+# ======================================================================
+# Main loop
+# ======================================================================
+
+func _process(delta: float) -> void:
+	delta = minf(delta, 0.05)
+	time += delta
+	match phase:
+		Phase.BANNER:
+			banner_timer -= delta
+			if banner_timer <= 0.0:
+				hud.hide_banner()
+				phase = Phase.PLAY
+		Phase.PLAY:
+			_update_play(delta)
+		_:
+			pass
+	if phase != Phase.DRAFT:
+		_update_fx(delta)
+	position = Vector2(randf_range(-shake, shake), randf_range(-shake, shake)) if shake > 0.1 else Vector2.ZERO
+	var goal: float = float(BAR_GOALS[mini(bar_goal_index, BAR_GOALS.size() - 1)])
+	hud.update_stats(hp, MAX_HP, wave_index + 1, WAVES.size(), chitin, bar_value, goal)
+	queue_redraw()
+
+
+func _update_play(delta: float) -> void:
+	wave_time += delta
+
+	# spawns
+	while not spawn_queue.is_empty() and float(spawn_queue[0]["at"]) <= wave_time:
+		var s: Dictionary = spawn_queue.pop_front()
+		if s["bird"]:
+			if bird.is_empty():
+				_start_bird()
+			else:
+				s["at"] = wave_time + 3.0
+				spawn_queue.append(s)
+				_sort_queue()
+				break
+		else:
+			var b = Bug.new(int(s["kind"]), int(s["side"]))
+			b.is_alarm = bool(s["alarm"])
+			bugs.append(b)
+
+	# escape alarm: the scout comes back with 3 soldiers
+	for i in range(alarms.size() - 1, -1, -1):
+		alarms[i]["t"] = float(alarms[i]["t"]) - delta
+		if float(alarms[i]["t"]) <= 0.0:
+			var side: int = int(alarms[i]["side"])
+			spawn_queue.append({"at": wave_time, "kind": Bug.Kind.SUGAR, "side": side, "bird": false, "alarm": true})
+			for k in 3:
+				spawn_queue.append({"at": wave_time + 1.2 * (k + 1), "kind": Bug.Kind.CARPENTER, "side": side, "bird": false, "alarm": true})
+			_sort_queue()
+			alarms.remove_at(i)
+			_popup(Vector2(360, Pit.SURFACE_Y - 60), "Soldiers incoming!", Color(1.0, 0.5, 0.4))
+
+	# larva timers
+	if overheat_timer > 0.0:
+		overheat_timer -= delta
+		if overheat_timer <= 0.0:
+			heat = 1.0
+	else:
+		heat = maxf(0.0, heat - HEAT_DRAIN * delta)
+	if hunker_timer > 0.0:
+		hunker_timer -= delta
+		if hunker_timer <= 0.0:
+			hunker_cooldown = HUNKER_COOLDOWN
+	else:
+		hunker_cooldown = maxf(0.0, hunker_cooldown - delta)
+	snap_timer = maxf(0.0, snap_timer - delta)
+	bird_cooldown = maxf(0.0, bird_cooldown - delta)
+
+	# hold to clamp
+	if pointer_down and not gesture_used and clamped == null:
+		if time - press_time >= HOLD_TIME and press_pos.distance_to(cur_pos) < HOLD_SLOP:
+			gesture_used = true
+			_try_clamp()
+
+	# flick hits land after the sand travels
+	for i in range(pending_hits.size() - 1, -1, -1):
+		var h: Dictionary = pending_hits[i]
+		if float(h["at"]) <= time:
+			pending_hits.remove_at(i)
+			_resolve_flick(h)
+
+	# bugs
+	var slide_mult: float = 1.25 if _has("glass") else 1.0
+	var quick: bool = _has("quicksand")
+	for b in bugs:
+		if b.state == Bug.State.CLAMPED:
+			b.anim += delta
+			continue
+		var was_sliding: bool = b.state == Bug.State.SLIDE
+		b.update(delta, slide_mult, quick)
+		if was_sliding and b.state == Bug.State.DAZED:
+			_vibrate(20)
+		if b.state == Bug.State.APPROACH:
+			b.step_timer -= delta
+			if b.step_timer <= 0.0:
+				b.step_timer = b.ripple_interval()
+				_spawn_ripple(b)
+		if b.escaped and not b.escape_counted:
+			b.escape_counted = true
+			escaped_count += 1
+			_popup(Pit.rim(b.side) + Vector2(0, -40), "Escaped", Color(1.0, 0.6, 0.5))
+			if b.kind == Bug.Kind.SUGAR and not b.is_alarm and not alarm_used:
+				alarm_used = true
+				alarms.append({"t": ALARM_DELAY, "side": b.side})
+				_popup(Vector2(360, Pit.SURFACE_Y - 100), "A scout got away...", Color(1.0, 0.7, 0.5))
+	bugs = bugs.filter(func(x) -> bool: return x.state != Bug.State.GONE)
+
+	if clamped != null:
+		_update_drag(delta)
+
+	_update_bird(delta)
+
+	if phase == Phase.PLAY and _wave_done():
+		if wave_index + 1 < WAVES.size():
+			_start_wave(wave_index + 1)
+		else:
+			_finish(true)
+
+
+func _update_fx(delta: float) -> void:
+	shake = maxf(0.0, shake - 40.0 * delta)
+	antenna_glow = maxf(0.0, antenna_glow - 2.5 * delta)
+	damage_flash = maxf(0.0, damage_flash - delta)
+	var target_hunker: float = 1.0 if hunker_timer > 0.0 else 0.0
+	hunker_amount = move_toward(hunker_amount, target_hunker, delta * 7.0)
+	var target_open: float = 0.15 if (snap_timer > 0.0 or clamped != null) else 1.0
+	mandible_open = move_toward(mandible_open, target_open, delta * (14.0 if target_open < mandible_open else 4.0))
+
+	var antenna: Vector2 = _antenna_point()
+	for i in range(ripples.size() - 1, -1, -1):
+		var r: Dictionary = ripples[i]
+		r["r"] = float(r["r"]) + float(r["speed"]) * delta
+		if not r["hit"] and float(r["r"]) >= (r["o"] as Vector2).distance_to(antenna):
+			r["hit"] = true
+			antenna_glow = maxf(antenna_glow, float(r["glow"]))
+			_vibrate(int(r["buzz"]))
+		if float(r["r"]) > float(r["max"]):
+			ripples.remove_at(i)
+
+	for i in range(dust.size() - 1, -1, -1):
+		dust[i]["life"] = float(dust[i]["life"]) - delta
+		if float(dust[i]["life"]) <= 0.0:
+			dust.remove_at(i)
+
+	for i in range(grains.size() - 1, -1, -1):
+		var g: Dictionary = grains[i]
+		var v: Vector2 = g["v"]
+		v.y += 1800.0 * delta
+		g["v"] = v
+		g["p"] = (g["p"] as Vector2) + v * delta
+		g["life"] = float(g["life"]) - delta
+		if float(g["life"]) <= 0.0:
+			grains.remove_at(i)
+
+	for i in range(popups.size() - 1, -1, -1):
+		popups[i]["life"] = float(popups[i]["life"]) - delta
+		popups[i]["p"] = (popups[i]["p"] as Vector2) + Vector2(0, -40.0 * delta)
+		if float(popups[i]["life"]) <= 0.0:
+			popups.remove_at(i)
+
+
+# ======================================================================
+# Input: one pointer, touch on phones and mouse on PC (touch emulation)
+# ======================================================================
+
+func _input(event) -> void:
+	if event is InputEventKey:
+		if event.pressed and not event.echo:
+			_on_key(event.keycode)
+		return
+	if phase != Phase.PLAY:
+		return
+	if event is InputEventScreenTouch:
+		if event.index != 0:
+			return
+		if event.pressed:
+			_pointer_press(event.position)
+		else:
+			_pointer_release(event.position)
+	elif event is InputEventScreenDrag:
+		if event.index != 0:
+			return
+		_pointer_move(event.position)
+
+
+func _on_key(code: int) -> void:
+	if phase == Phase.OVER and (code == KEY_R or code == KEY_ENTER):
+		_on_restart()
+		return
+	if phase != Phase.PLAY:
+		return
+	match code:
+		KEY_A, KEY_LEFT:
+			_flick(-1)
+		KEY_D, KEY_RIGHT:
+			_flick(1)
+		KEY_W, KEY_UP:
+			_flick(0)
+		KEY_SPACE, KEY_S, KEY_DOWN:
+			_hunker()
+		_:
+			pass
+
+
+func _pointer_press(pos: Vector2) -> void:
+	pointer_down = true
+	press_pos = pos
+	cur_pos = pos
+	press_time = time
+	gesture_used = false
+
+
+func _pointer_move(pos: Vector2) -> void:
+	cur_pos = pos
+	if not pointer_down or gesture_used or clamped != null:
+		return
+	var d: Vector2 = pos - press_pos
+	if time - press_time > SWIPE_TIME:
+		return
+	if d.y <= -SWIPE_DIST:
+		gesture_used = true
+		var aim: int = 0
+		if absf(d.x) > absf(d.y) * 0.35:
+			aim = 1 if d.x > 0.0 else -1
+		_flick(aim)
+	elif d.y >= SWIPE_DIST * 1.2 and absf(d.y) > absf(d.x):
+		gesture_used = true
+		_hunker()
+
+
+func _pointer_release(pos: Vector2) -> void:
+	if not pointer_down:
+		return
+	pointer_down = false
+	cur_pos = pos
+	if clamped != null:
+		_release_clamp("Let go")
+		return
+	if gesture_used:
+		return
+	if time - press_time < HOLD_TIME and press_pos.distance_to(pos) < HOLD_SLOP:
+		if time - last_tap_time <= DOUBLE_TAP:
+			last_tap_time = -10.0
+			_hunker()
+		else:
+			last_tap_time = time
+
+
+# ======================================================================
+# Larva actions
+# ======================================================================
+
+func _flick(aim: int) -> void:
+	if hunker_timer > 0.0 or clamped != null:
+		return
+	if overheat_timer > 0.0:
+		_popup(Pit.VERTEX + Vector2(0, -110), "Too hot!", Color(1.0, 0.55, 0.2))
+		return
+	flick_count += 1
+	heat += 1.0
+	var target = _pick_flick_target(aim)
+	var side: int = aim
+	var land: Vector2
+	if target != null:
+		side = target.side
+		land = target.position()
+	else:
+		if side == 0:
+			side = -1 if randf() < 0.5 else 1
+		land = Pit.slope_point(side, 0.45)
+	_spawn_grains(_mandible_tip(), land, 18)
+	_add_dust(Pit.rim(side).x + side * -40.0, DUST_FLICK * _dust_mult(), 42.0)
+	pending_hits.append({"at": time + FLICK_TRAVEL, "target": target, "side": side, "count": flick_count, "land": land})
+	snap_timer = maxf(snap_timer, 0.08)
+	shake = maxf(shake, 3.0)
+	_vibrate(18)
+	if heat >= HEAT_CAP:
+		_overheat()
+
+
+func _pick_flick_target(aim: int):
+	var best = null
+	var best_score: float = -1.0
+	for b in bugs:
+		if not b.on_slope():
+			continue
+		if aim != 0 and b.side != aim:
+			continue
+		var score: float = b.t + (0.5 if b.grip < b.max_grip else 0.0)
+		if score > best_score:
+			best_score = score
+			best = b
+	if best == null and aim != 0:
+		return _pick_flick_target(0)
+	return best
+
+
+func _resolve_flick(h: Dictionary) -> void:
+	var count: int = int(h["count"])
+	var target = h["target"]
+	if _has("landslide") and count % 4 == 0:
+		_popup(Vector2(360, Pit.SURFACE_Y + 60), "Landslide!", Color(1.0, 0.85, 0.5))
+		shake = maxf(shake, 9.0)
+		for b in bugs:
+			if b.on_slope():
+				_spawn_grains(b.position() + Vector2(0, -60), b.position(), 6)
+				if b.hit(1):
+					_on_knocked(b)
+		return
+	if target == null or not bugs.has(target):
+		return
+	if _has("static") and count % 5 == 0:
+		if target.knock_loose():
+			_popup(target.position() + Vector2(0, -40), "Zap!", Color(0.6, 0.9, 1.0))
+			_on_knocked(target)
+		return
+	if target.hit(1):
+		_on_knocked(target)
+	elif target.on_slope():
+		_popup(target.position() + Vector2(0, -36), "Gripping", Color(0.9, 0.9, 0.9))
+
+
+func _on_knocked(b) -> void:
+	_popup(b.position() + Vector2(0, -40), "Loose!", Color(1.0, 0.9, 0.5))
+	var dir: Vector2 = (Pit.VERTEX - Pit.rim(b.side)).normalized()
+	for k in 8:
+		grains.append({"p": b.position() + Vector2(randf_range(-10, 10), -4), "v": dir * randf_range(200, 420) + Vector2(0, -200), "life": randf_range(0.3, 0.5)})
+	_vibrate(30)
+
+
+func _overheat() -> void:
+	heat = HEAT_CAP
+	overheat_timer = OVERHEAT_LOCK
+	_add_dust(Pit.VERTEX.x, DUST_PLUME * _dust_mult(), 120.0)
+	_popup(Pit.VERTEX + Vector2(0, -130), "Overheated!", Color(1.0, 0.45, 0.15))
+	_vibrate(80)
+	if bird.is_empty() and bird_cooldown <= 0.0:
+		_start_bird()
+
+
+func _hunker() -> void:
+	if hunker_timer > 0.0 or hunker_cooldown > 0.0:
+		return
+	if clamped != null:
+		_release_clamp("Let go")
+	hunker_timer = HUNKER_TIME
+	_vibrate(25)
+
+
+func _try_clamp() -> void:
+	if hunker_timer > 0.0 or snap_timer > 0.0:
+		return
+	snap_timer = SNAP_COOLDOWN
+	var best = null
+	for b in bugs:
+		if b.in_strike_zone() and (best == null or b.t > best.t):
+			best = b
+	if best == null:
+		_popup(Pit.VERTEX + Vector2(0, -110), "Snap!", Color(0.8, 0.8, 0.8))
+		_vibrate(10)
+		return
+	_vibrate(45)
+	shake = maxf(shake, 5.0)
+	if _has("serrated") and best.kind == Bug.Kind.SUGAR:
+		_popup(Pit.VERTEX + Vector2(0, -110), "Serrated!", Color(1.0, 0.4, 0.4))
+		_eat(best)
+		return
+	clamped = best
+	best.state = Bug.State.CLAMPED
+	drag_progress = 0.0
+	drag_break = 0.0
+	drag_side = -1 if randf() < 0.5 else 1
+	drag_flip_timer = _flip_interval(best)
+	drag_dust_timer = 0.0
+
+
+func _flip_interval(b) -> float:
+	var base: float
+	if b.kind == Bug.Kind.SUGAR:
+		base = randf_range(0.6, 1.1)
+	else:
+		base = randf_range(0.4, 0.8)
+	return base * (1.4 if _has("paralytic") else 1.0)
+
+
+func _update_drag(delta: float) -> void:
+	var b = clamped
+	var off: Vector2 = cur_pos - press_pos
+	var pulling: bool = off.y > 35.0
+	var steer: int = 0
+	if absf(off.x) > 30.0:
+		steer = 1 if off.x > 0.0 else -1
+	drag_flip_timer -= delta
+	if drag_flip_timer <= 0.0:
+		drag_side = -drag_side
+		drag_flip_timer = _flip_interval(b)
+	var rate: float = DRAG_RATE_SUGAR if b.kind == Bug.Kind.SUGAR else DRAG_RATE_CARPENTER
+	if _has("paralytic"):
+		rate *= 1.4
+	if pulling:
+		var mult: float = 1.0
+		if steer == drag_side:
+			mult = DRAG_STEER_BONUS
+			drag_break = maxf(0.0, drag_break - 0.2 * delta)
+		elif steer == -drag_side:
+			mult = DRAG_STEER_WRONG
+			drag_break += DRAG_BREAK_RATE * delta
+		drag_progress += rate * mult * delta
+	else:
+		drag_break += DRAG_BREAK_RATE * delta
+	drag_dust_timer -= delta
+	if drag_dust_timer <= 0.0:
+		drag_dust_timer = 0.5
+		_add_dust(Pit.VERTEX.x + randf_range(-60, 60), DUST_DRAG * _dust_mult(), 28.0)
+	if drag_progress >= 1.0:
+		clamped = null
+		_eat(b)
+	elif drag_break >= 1.0:
+		_release_clamp("Broke free!")
+
+
+func _release_clamp(msg: String) -> void:
+	var b = clamped
+	clamped = null
+	if b == null:
+		return
+	b.t = 0.86
+	b.state = Bug.State.CLIMB
+	b.grip = b.max_grip
+	b.flash = 0.3
+	_popup(Pit.VERTEX + Vector2(0, -110), msg, Color(1.0, 0.7, 0.5))
+
+
+func _eat(b) -> void:
+	b.state = Bug.State.GONE
+	eaten_count += 1
+	var bio: int = 10 if b.kind == Bug.Kind.SUGAR else 25
+	var chit: int = 1 if b.kind == Bug.Kind.SUGAR else 3
+	chitin += chit
+	heat = maxf(0.0, heat - 1.0)
+	if _has("vampiric"):
+		heat = 0.0
+		overheat_timer = 0.0
+		hp = mini(MAX_HP, hp + 1)
+	_popup(Pit.VERTEX + Vector2(0, -80), "+%d biomass" % bio, Color(0.6, 1.0, 0.5))
+	_vibrate(60)
+	_add_biomass(bio)
+
+
+func _add_biomass(n: int) -> void:
+	bar_value += n
+	var goal: float = float(BAR_GOALS[mini(bar_goal_index, BAR_GOALS.size() - 1)])
+	if bar_value >= goal:
+		var options: Array = Perks.choices(perks_taken, 3)
+		if options.is_empty():
+			bar_value = goal
+			return
+		bar_value -= goal
+		bar_goal_index += 1
+		if clamped != null:
+			_release_clamp("Let go")
+		phase = Phase.DRAFT
+		pointer_down = false
+		hud.show_draft(options)
+
+
+func _on_perk_chosen(id: String) -> void:
+	perks_taken.append(id)
+	hud.hide_draft()
+	pointer_down = false
+	gesture_used = true
+	_popup(Vector2(360, 700), Perks.perk_name(id), Color(0.7, 1.0, 0.6))
+	phase = Phase.PLAY
+
+
+func _damage(n: int) -> void:
+	hp -= n
+	damage_flash = 0.45
+	shake = maxf(shake, 14.0)
+	_vibrate(150)
+	_popup(Pit.VERTEX + Vector2(0, -150), "-%d HP" % n, Color(1.0, 0.3, 0.3))
+	if hp <= 0:
+		hp = 0
+		_finish(false)
+
+
+func _has(id: String) -> bool:
+	return perks_taken.has(id)
+
+
+func _dust_mult() -> float:
+	return 0.4 if _has("silent") else 1.0
+
+
+# ======================================================================
+# Bird hazard
+# ======================================================================
+
+func _start_bird() -> void:
+	bird = {"state": "warn", "timer": BIRD_WARN, "x": 360.0 + randf_range(-80.0, 80.0), "hit": false}
+	ripples.append({"o": Vector2(float(bird["x"]), Pit.SURFACE_Y + 20.0), "r": 0.0, "speed": 700.0, "w": 9.0,
+		"c": Color(1.0, 0.85, 0.7), "max": 900.0, "hit": false, "glow": 1.0, "buzz": 90})
+	shake = maxf(shake, 6.0)
+
+
+func _update_bird(delta: float) -> void:
+	if bird.is_empty():
+		return
+	bird["timer"] = float(bird["timer"]) - delta
+	var st: String = bird["state"]
+	if st == "warn" and float(bird["timer"]) <= 0.0:
+		if _dust_active():
+			bird["state"] = "peck"
+			bird["timer"] = 0.55
+		else:
+			bird["state"] = "leave"
+			bird["timer"] = 0.8
+			_popup(Vector2(float(bird["x"]), Pit.SURFACE_Y - 60), "No dust, the bird moved on", Color(0.85, 0.9, 1.0))
+	elif st == "peck":
+		if not bird["hit"] and float(bird["timer"]) <= 0.3:
+			bird["hit"] = true
+			_bird_strike()
+		if float(bird["timer"]) <= 0.0:
+			bird["state"] = "retract"
+			bird["timer"] = 0.35
+	elif st == "retract" and float(bird["timer"]) <= 0.0:
+		bird["state"] = "leave"
+		bird["timer"] = 0.6
+	elif st == "leave" and float(bird["timer"]) <= 0.0:
+		bird = {}
+		bird_cooldown = BIRD_COOLDOWN
+
+
+func _bird_strike() -> void:
+	shake = maxf(shake, 12.0)
+	if hunker_timer > 0.0:
+		_popup(Pit.VERTEX + Vector2(0, -150), "Safe! +%d" % SURVIVAL_BONUS, Color(0.6, 1.0, 0.9))
+		_vibrate(40)
+		_add_biomass(SURVIVAL_BONUS)
+		return
+	var dmg: int = 1
+	if clamped != null:
+		dmg = 2
+		_release_clamp("Dropped it!")
+	_damage(dmg)
+
+
+func _dust_active() -> bool:
+	return not dust.is_empty()
+
+
+# ======================================================================
+# Effects helpers
+# ======================================================================
+
+func _spawn_ripple(b) -> void:
+	var origin := Vector2(clampf(b.x, 0.0, Pit.W), Pit.SURFACE_Y + 30.0)
+	var sugar: bool = b.kind == Bug.Kind.SUGAR
+	ripples.append({
+		"o": origin, "r": 0.0,
+		"speed": 520.0 if sugar else 330.0,
+		"w": 2.0 if sugar else 6.0,
+		"c": Color(1.0, 0.85, 0.45) if sugar else Color(1.0, 0.55, 0.35),
+		"max": origin.distance_to(_antenna_point()) + 40.0,
+		"hit": false,
+		"glow": 0.55 if sugar else 1.0,
+		"buzz": 12 if sugar else 35,
+	})
+
+
+func _add_dust(x: float, life: float, size: float) -> void:
+	dust.append({"x": x, "life": life, "max": life, "size": size})
+
+
+func _spawn_grains(from: Vector2, to: Vector2, n: int) -> void:
+	var travel: float = FLICK_TRAVEL
+	var g := Vector2(0, 1800.0)
+	for k in n:
+		var dest: Vector2 = to + Vector2(randf_range(-18, 18), randf_range(-10, 6))
+		var v: Vector2 = (dest - from) / travel - g * travel * 0.5
+		grains.append({"p": from + Vector2(randf_range(-6, 6), 0), "v": v * randf_range(0.92, 1.08), "life": travel + randf_range(0.05, 0.2)})
+
+
+func _popup(p: Vector2, text: String, col: Color) -> void:
+	popups.append({"p": p, "text": text, "c": col, "life": 1.2})
+
+
+func _vibrate(ms: int) -> void:
+	if ms > 0:
+		Input.vibrate_handheld(ms)
+
+
+func _antenna_point() -> Vector2:
+	return Pit.VERTEX + Vector2(0, -28)
+
+
+func _mandible_tip() -> Vector2:
+	return Pit.VERTEX + Vector2(0, -46)
+
+
+# ======================================================================
+# Drawing
+# ======================================================================
+
+func _draw() -> void:
+	var W: float = Pit.W
+	var H: float = Pit.H
+	var sy: float = Pit.SURFACE_Y
+	# sky
+	draw_polygon(PackedVector2Array([Vector2(-40, -40), Vector2(W + 40, -40), Vector2(W + 40, sy), Vector2(-40, sy)]),
+		PackedColorArray([Color(0.42, 0.62, 0.78), Color(0.42, 0.62, 0.78), Color(0.93, 0.82, 0.62), Color(0.93, 0.82, 0.62)]))
+	draw_circle(Vector2(590, 120), 46.0, Color(1.0, 0.93, 0.7, 0.9))
+	# soil with depth bands
+	draw_polygon(PackedVector2Array([Vector2(-40, sy), Vector2(W + 40, sy), Vector2(W + 40, H + 40), Vector2(-40, H + 40)]),
+		PackedColorArray([Color(0.50, 0.37, 0.24), Color(0.50, 0.37, 0.24), Color(0.20, 0.13, 0.08), Color(0.20, 0.13, 0.08)]))
+	for r in roots:
+		draw_polyline(r, Color(0.33, 0.22, 0.13), 5.0)
+	for pb in pebbles:
+		draw_circle(pb["p"], pb["r"], pb["c"])
+	# ripples through the soil
+	for rp in ripples:
+		var a: float = 1.0 - float(rp["r"]) / float(rp["max"])
+		var c: Color = rp["c"]
+		c.a = clampf(a, 0.0, 1.0) * 0.85
+		_draw_soil_ring(rp["o"], float(rp["r"]), c, float(rp["w"]))
+	# the funnel: open air plus loose sand on each slope
+	draw_colored_polygon(pit_poly, Color(0.30, 0.24, 0.18))
+	var shade := PackedVector2Array([Pit.RIM_L, Pit.RIM_R, Pit.VERTEX])
+	draw_polygon(shade, PackedColorArray([Color(0.62, 0.52, 0.38, 0.5), Color(0.62, 0.52, 0.38, 0.5), Color(0.2, 0.15, 0.1, 0.4)]))
+	var sand := Color(0.86, 0.74, 0.52)
+	draw_line(Pit.RIM_L, Pit.VERTEX, sand, 12.0)
+	draw_line(Pit.RIM_R, Pit.VERTEX, sand, 12.0)
+	# strike zone hint
+	var zl: Vector2 = Pit.slope_point(-1, Pit.STRIKE_T)
+	var zr: Vector2 = Pit.slope_point(1, Pit.STRIKE_T)
+	draw_line(zl, Pit.VERTEX, Color(0.95, 0.6, 0.35, 0.55), 12.0)
+	draw_line(zr, Pit.VERTEX, Color(0.95, 0.6, 0.35, 0.55), 12.0)
+	# grass line
+	draw_line(Vector2(-40, sy), Pit.RIM_L, Color(0.36, 0.55, 0.22), 8.0)
+	draw_line(Pit.RIM_R, Vector2(W + 40, sy), Color(0.36, 0.55, 0.22), 8.0)
+	for tf in tufts:
+		var tv: Vector2 = tf
+		draw_line(Vector2(tv.x, sy), Vector2(tv.x - 3.0, sy - tv.y), Color(0.3, 0.5, 0.18), 2.0)
+		draw_line(Vector2(tv.x, sy), Vector2(tv.x + 4.0, sy - tv.y * 0.7), Color(0.38, 0.6, 0.24), 2.0)
+	# bird shadow
+	if not bird.is_empty():
+		_draw_bird_shadow()
+	# bugs
+	for b in bugs:
+		if b == clamped:
+			continue
+		b.draw(self, b.position(), b.heading())
+	# larva and the clamped bug
+	_draw_larva()
+	# sand grains
+	for g in grains:
+		draw_circle(g["p"], 2.6, Color(0.93, 0.82, 0.58))
+	# dust above the rim
+	for d in dust:
+		var life: float = float(d["life"]) / float(d["max"])
+		var size: float = float(d["size"])
+		var dy: float = (1.0 - life) * 40.0
+		var col := Color(0.88, 0.78, 0.6, 0.55 * life)
+		var x: float = d["x"]
+		draw_circle(Vector2(x, sy - 14.0 - dy), size * 0.6, col)
+		draw_circle(Vector2(x - size * 0.5, sy - 6.0 - dy * 0.7), size * 0.45, col)
+		draw_circle(Vector2(x + size * 0.5, sy - 8.0 - dy * 0.8), size * 0.5, col)
+	# bird beak strike
+	if not bird.is_empty():
+		_draw_bird_beak()
+	# drag UI
+	if clamped != null:
+		_draw_drag_ui()
+	# popups
+	var font: Font = ThemeDB.fallback_font
+	for p in popups:
+		var pc: Color = p["c"]
+		pc.a = clampf(float(p["life"]) / 0.4, 0.0, 1.0)
+		var pp: Vector2 = p["p"]
+		draw_string_outline(font, pp - Vector2(200, 0), String(p["text"]), HORIZONTAL_ALIGNMENT_CENTER, 400.0, 28, 6, Color(0, 0, 0, pc.a * 0.8))
+		draw_string(font, pp - Vector2(200, 0), String(p["text"]), HORIZONTAL_ALIGNMENT_CENTER, 400.0, 28, pc)
+	if damage_flash > 0.0:
+		draw_rect(Rect2(-40, -40, W + 80, H + 80), Color(0.9, 0.1, 0.05, damage_flash * 0.5))
+
+
+func _draw_soil_ring(center: Vector2, r: float, col: Color, width: float) -> void:
+	if r <= 1.0:
+		return
+	var n: int = 64
+	var pts := PackedVector2Array()
+	for i in n + 1:
+		var a: float = TAU * float(i) / float(n)
+		var p: Vector2 = center + Vector2(cos(a), sin(a)) * r
+		var inside: bool = p.y >= Pit.SURFACE_Y + 4.0 and not Geometry2D.is_point_in_polygon(p, pit_poly)
+		if inside:
+			pts.append(p)
+		else:
+			if pts.size() >= 2:
+				draw_polyline(pts, col, width)
+			pts = PackedVector2Array()
+	if pts.size() >= 2:
+		draw_polyline(pts, col, width)
+
+
+func _draw_larva() -> void:
+	var v: Vector2 = Pit.VERTEX
+	var sink: float = hunker_amount * 46.0
+	var head: Vector2 = v + Vector2(0, 8.0 + sink)
+	var heat_t: float = clampf(heat / HEAT_CAP, 0.0, 1.0)
+	# abdomen, seen through the cutaway
+	var body_col := Color(0.55, 0.45, 0.34)
+	var body_c: Vector2 = head + Vector2(0, 62)
+	var pulse: float = 1.0 + sin(time * 3.0) * 0.03
+	_ellipse(body_c, Vector2(52, 42) * pulse, body_col)
+	draw_set_transform(Vector2.ZERO, 0.0, Vector2.ONE)
+	for k in 4:
+		var yy: float = body_c.y - 24.0 + k * 15.0
+		draw_arc(Vector2(body_c.x, yy - 30.0), 50.0, PI * 0.28, PI * 0.72, 16, Color(0.4, 0.31, 0.22), 2.0)
+	for k in 10:
+		var a: float = TAU * k / 10.0
+		var p: Vector2 = body_c + Vector2(cos(a) * 52.0, sin(a) * 42.0) * pulse
+		draw_line(p, p + Vector2(cos(a), sin(a)) * 7.0, Color(0.35, 0.27, 0.2), 1.5)
+	# head
+	_ellipse(head, Vector2(26, 17), Color(0.47, 0.37, 0.27))
+	draw_set_transform(Vector2.ZERO, 0.0, Vector2.ONE)
+	draw_circle(head + Vector2(-9, -6), 2.6, Color(0.1, 0.07, 0.05))
+	draw_circle(head + Vector2(9, -6), 2.6, Color(0.1, 0.07, 0.05))
+	# antennae, glowing when a ripple arrives
+	var ant_col := Color(0.4, 0.32, 0.24).lerp(Color(1.0, 0.95, 0.6), antenna_glow)
+	draw_line(head + Vector2(-6, -12), head + Vector2(-22, -36), ant_col, 2.0 + antenna_glow * 2.0)
+	draw_line(head + Vector2(6, -12), head + Vector2(22, -36), ant_col, 2.0 + antenna_glow * 2.0)
+	# mandibles: cream when cool, orange when hot
+	var m_col := Color(0.93, 0.86, 0.7).lerp(Color(1.0, 0.42, 0.08), heat_t)
+	if overheat_timer > 0.0:
+		m_col = m_col.lerp(Color(1.0, 0.2, 0.05), 0.5 + 0.5 * sin(time * 20.0))
+	var open: float = mandible_open
+	for s in [-1, 1]:
+		var a: Vector2 = head + Vector2(12.0 * s, -10.0)
+		var c: Vector2 = head + Vector2(s * (26.0 + 18.0 * open), -32.0)
+		var b: Vector2 = head + Vector2(s * (4.0 + 30.0 * open), -52.0 + 8.0 * (1.0 - open))
+		var pts := PackedVector2Array()
+		for i in 11:
+			var k: float = i / 10.0
+			pts.append(a * (1.0 - k) * (1.0 - k) + c * 2.0 * (1.0 - k) * k + b * k * k)
+		draw_polyline(pts, Color(0.25, 0.17, 0.1), 9.0)
+		draw_polyline(pts, m_col, 5.5)
+	# clamped prey, pulled under as the drag fills
+	if clamped != null:
+		var tip: Vector2 = head + Vector2(0, -46.0 + drag_progress * 40.0)
+		var shake_x: float = sin(time * 40.0) * 3.0 * (1.0 - drag_progress)
+		clamped.draw(self, tip + Vector2(shake_x, 10.0), -PI * 0.5 + 0.3 * drag_side, drag_progress)
+	# sand plug when hunkered
+	if hunker_amount > 0.01:
+		var h: float = 70.0 * hunker_amount
+		var depth: float = Pit.VERTEX.y - Pit.SURFACE_Y
+		var tt: float = 1.0 - h / depth
+		var l: Vector2 = Pit.slope_point(-1, tt)
+		var r: Vector2 = Pit.slope_point(1, tt)
+		draw_colored_polygon(PackedVector2Array([l, r, Pit.VERTEX + Vector2(0, 2)]), Color(0.82, 0.7, 0.5))
+		draw_line(l, r, Color(0.9, 0.8, 0.6), 3.0)
+	# heat pips
+	for i in 3:
+		var on: bool = heat >= float(i) + 0.5
+		var pc: Color = Color(1.0, 0.5, 0.15) if on else Color(0.2, 0.15, 0.1, 0.6)
+		draw_circle(v + Vector2(-24.0 + 24.0 * i, 150.0), 7.0, pc)
+
+
+func _ellipse(center: Vector2, radii: Vector2, col: Color) -> void:
+	draw_set_transform(center, 0.0, radii)
+	draw_circle(Vector2.ZERO, 1.0, col)
+
+
+func _draw_bird_shadow() -> void:
+	var st: String = bird["state"]
+	var k: float = 1.0
+	if st == "warn":
+		k = 1.0 - float(bird["timer"]) / BIRD_WARN
+	elif st == "leave":
+		k = clampf(float(bird["timer"]) / 0.8, 0.0, 1.0)
+	var x: float = bird["x"]
+	var col := Color(0.05, 0.03, 0.02, 0.45 * k)
+	_ellipse(Vector2(x, Pit.SURFACE_Y - 4.0), Vector2(70.0 + 120.0 * k, 10.0 + 14.0 * k), col)
+	draw_set_transform(Vector2.ZERO, 0.0, Vector2.ONE)
+	if st == "warn":
+		var font: Font = ThemeDB.fallback_font
+		var blink: float = 0.5 + 0.5 * sin(time * 18.0)
+		draw_string_outline(font, Vector2(x - 40, Pit.SURFACE_Y - 70), "!", HORIZONTAL_ALIGNMENT_CENTER, 80.0, 64, 8, Color(0, 0, 0, blink))
+		draw_string(font, Vector2(x - 40, Pit.SURFACE_Y - 70), "!", HORIZONTAL_ALIGNMENT_CENTER, 80.0, 64, Color(1.0, 0.35, 0.2, blink))
+
+
+func _draw_bird_beak() -> void:
+	var st: String = bird["state"]
+	if st != "peck" and st != "retract":
+		return
+	var k: float
+	if st == "peck":
+		k = clampf((0.55 - float(bird["timer"])) / 0.25, 0.0, 1.0)
+	else:
+		k = clampf(float(bird["timer"]) / 0.35, 0.0, 1.0)
+	var tip_y: float = lerpf(-80.0, Pit.VERTEX.y - 30.0, k)
+	var x: float = lerpf(float(bird["x"]), Pit.VERTEX.x, k)
+	var head_c := Vector2(x, tip_y - 210.0)
+	draw_circle(head_c, 78.0, Color(0.45, 0.36, 0.28))
+	draw_circle(head_c + Vector2(-26, 20), 12.0, Color(0.05, 0.05, 0.05))
+	draw_colored_polygon(PackedVector2Array([head_c + Vector2(-34, 50), head_c + Vector2(34, 50), Vector2(x, tip_y)]), Color(0.25, 0.2, 0.15))
+
+
+func _draw_drag_ui() -> void:
+	var c: Vector2 = Pit.VERTEX + Vector2(0, 230)
+	draw_arc(c, 54.0, 0.0, TAU, 48, Color(0, 0, 0, 0.5), 12.0)
+	draw_arc(c, 54.0, -PI * 0.5, -PI * 0.5 + TAU * clampf(drag_progress, 0.0, 1.0), 48, Color(0.55, 0.9, 0.4), 12.0)
+	if drag_break > 0.0:
+		draw_arc(c, 70.0, -PI * 0.5, -PI * 0.5 + TAU * clampf(drag_break, 0.0, 1.0), 48, Color(1.0, 0.3, 0.25), 6.0)
+	# arrow to the side to steer
+	var dir: float = float(drag_side)
+	var base: Vector2 = c + Vector2(dir * 90.0, 0)
+	draw_colored_polygon(PackedVector2Array([base + Vector2(dir * 46.0, 0), base + Vector2(0, -26), base + Vector2(0, 26)]), Color(1.0, 0.9, 0.4))
+	var font: Font = ThemeDB.fallback_font
+	draw_string_outline(font, c + Vector2(-200, 110), "Drag down + steer", HORIZONTAL_ALIGNMENT_CENTER, 400.0, 26, 6, Color(0, 0, 0, 0.8))
+	draw_string(font, c + Vector2(-200, 110), "Drag down + steer", HORIZONTAL_ALIGNMENT_CENTER, 400.0, 26, Color(1, 1, 1))

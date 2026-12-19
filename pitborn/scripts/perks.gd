@@ -1,0 +1,29 @@
+extends RefCounted
+## The perks used in the slice (a subset of the design doc's list).
+
+const LIST := [
+	{"id": "glass", "name": "Glass-Smooth Slope", "desc": "Loosened bugs slide 25% faster."},
+	{"id": "landslide", "name": "Landslide Trigger", "desc": "Every 4th flick hits every bug on the slopes."},
+	{"id": "quicksand", "name": "Quicksand Pocket", "desc": "Bugs climb 50% slower near the bottom."},
+	{"id": "paralytic", "name": "Paralytic Toxin", "desc": "The burrow drag goes 40% faster."},
+	{"id": "serrated", "name": "Serrated Jaws", "desc": "Sugar Ants die on the clamp, no drag."},
+	{"id": "vampiric", "name": "Vampiric Liquefaction", "desc": "Eating heals 1 HP and clears all heat."},
+	{"id": "silent", "name": "Silent Flick", "desc": "Flicks raise 60% less dust."},
+	{"id": "static", "name": "Static Sand", "desc": "Every 5th flick knocks its bug loose."},
+]
+
+
+static func choices(taken: Array, count: int) -> Array:
+	var pool: Array = []
+	for p in LIST:
+		if not taken.has(p["id"]):
+			pool.append(p)
+	pool.shuffle()
+	return pool.slice(0, count)
+
+
+static func perk_name(id: String) -> String:
+	for p in LIST:
+		if p["id"] == id:
+			return p["name"]
+	return id

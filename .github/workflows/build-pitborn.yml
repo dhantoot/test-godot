@@ -1,0 +1,63 @@
+name: Build PITBORN Windows exe
+
+on:
+  push:
+    branches: [main, pitborn]
+    paths:
+      - "pitborn/**"
+      - ".github/workflows/build-pitborn.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  GODOT_VERSION: "4.3"
+
+jobs:
+  windows:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: pitborn
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Download Godot and export templates
+        working-directory: ${{ runner.temp }}
+        run: |
+          base="https://github.com/godotengine/godot/releases/download/${GODOT_VERSION}-stable"
+          wget -q "$base/Godot_v${GODOT_VERSION}-stable_linux.x86_64.zip"
+          wget -q "$base/Godot_v${GODOT_VERSION}-stable_export_templates.tpz"
+          unzip -q "Godot_v${GODOT_VERSION}-stable_linux.x86_64.zip"
+          mv "Godot_v${GODOT_VERSION}-stable_linux.x86_64" godot
+          chmod +x godot
+          unzip -q "Godot_v${GODOT_VERSION}-stable_export_templates.tpz"
+          dest="$HOME/.local/share/godot/export_templates/${GODOT_VERSION}.stable"
+          mkdir -p "$dest"
+          mv templates/* "$dest/"
+
+      - name: Import project
+        run: timeout 600 "${{ runner.temp }}/godot" --headless --import 2>&1 | tee import.log
+
+      - name: Smoke test (60 s of game time, no input)
+        run: timeout 300 "${{ runner.temp }}/godot" --headless --fixed-fps 60 --quit-after 3600 2>&1 | tee run.log || true
+
+      - name: Export Windows build
+        run: |
+          mkdir -p build
+          "${{ runner.temp }}/godot" --headless --export-release "Windows Desktop" build/PITBORN.exe 2>&1 | tee export.log
+          test -f build/PITBORN.exe
+          ls -la build
+
+      - name: Fail on script errors
+        run: |
+          if grep -E "SCRIPT ERROR|Parse Error|Failed to load script|Invalid call|Invalid get|Invalid set|Invalid access|Invalid operands" import.log run.log export.log; then
+            echo "Script errors found"; exit 1
+          fi
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: PITBORN-windows
+          path: pitborn/build/PITBORN.exe
+          if-no-files-found: error
