@@ -1,4 +1,4 @@
-name: Build PITBORN Windows exe
+name: Build PITBORN (Windows exe + Android apk)
 
 on:
   push:
@@ -62,4 +62,88 @@ jobs:
         with:
           name: PITBORN-windows
           path: pitborn/build/PITBORN.exe
+          if-no-files-found: error
+
+  android:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: pitborn
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Download Godot and export templates
+        working-directory: ${{ runner.temp }}
+        run: |
+          base="https://github.com/godotengine/godot/releases/download/${GODOT_VERSION}-stable"
+          wget -q "$base/Godot_v${GODOT_VERSION}-stable_linux.x86_64.zip"
+          wget -q "$base/Godot_v${GODOT_VERSION}-stable_export_templates.tpz"
+          unzip -q "Godot_v${GODOT_VERSION}-stable_linux.x86_64.zip"
+          mv "Godot_v${GODOT_VERSION}-stable_linux.x86_64" godot
+          chmod +x godot
+          unzip -q "Godot_v${GODOT_VERSION}-stable_export_templates.tpz"
+          dest="$HOME/.local/share/godot/export_templates/${GODOT_VERSION}.stable"
+          mkdir -p "$dest"
+          mv templates/* "$dest/"
+
+      # The same debug key across builds lets a new APK install over the old one.
+      - name: Restore debug keystore
+        uses: actions/cache@v4
+        with:
+          path: ~/pitborn-debug.keystore
+          key: pitborn-debug-keystore-v1
+
+      - name: Set up Android signing and SDK paths
+        run: |
+          ks="$HOME/pitborn-debug.keystore"
+          if [ ! -f "$ks" ]; then
+            keytool -genkeypair -v -keystore "$ks" -storepass android -keypass android \
+              -alias androiddebugkey -keyalg RSA -keysize 2048 -validity 10000 \
+              -dname "CN=Android Debug,O=Android,C=US" -deststoretype pkcs12
+          fi
+          sdk="${ANDROID_HOME:-$ANDROID_SDK_ROOT}"
+          echo "SDK: $sdk"; ls "$sdk/build-tools" | tail -3
+          mkdir -p "$HOME/.config/godot"
+          for f in editor_settings-4.tres editor_settings-4.3.tres; do
+            cat > "$HOME/.config/godot/$f" <<EOT
+          [gd_resource type="EditorSettings" format=3]
+
+          [resource]
+          export/android/android_sdk_path = "$sdk"
+          export/android/java_sdk_path = "$JAVA_HOME"
+          export/android/debug_keystore = "$ks"
+          export/android/debug_keystore_user = "androiddebugkey"
+          export/android/debug_keystore_pass = "android"
+          EOT
+            sed -i 's/^          //' "$HOME/.config/godot/$f"
+          done
+          echo "GODOT_ANDROID_KEYSTORE_DEBUG_PATH=$ks" >> "$GITHUB_ENV"
+          echo "GODOT_ANDROID_KEYSTORE_DEBUG_USER=androiddebugkey" >> "$GITHUB_ENV"
+          echo "GODOT_ANDROID_KEYSTORE_DEBUG_PASSWORD=android" >> "$GITHUB_ENV"
+
+      - name: Import project
+        run: timeout 600 "${{ runner.temp }}/godot" --headless --import 2>&1 | tee import.log
+
+      - name: Export Android APK (debug-signed)
+        run: |
+          mkdir -p build
+          "${{ runner.temp }}/godot" --headless --export-debug "Android" build/PITBORN.apk 2>&1 | tee export.log
+          test -f build/PITBORN.apk
+          ls -la build
+
+      - name: Fail on script errors
+        run: |
+          if grep -E "SCRIPT ERROR|Parse Error|Failed to load script" import.log export.log; then
+            echo "Script errors found"; exit 1
+          fi
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: PITBORN-android
+          path: pitborn/build/PITBORN.apk
           if-no-files-found: error

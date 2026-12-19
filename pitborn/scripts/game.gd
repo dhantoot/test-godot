@@ -830,7 +830,7 @@ func _draw() -> void:
 		PackedColorArray([Color(0.42, 0.62, 0.78), Color(0.42, 0.62, 0.78), Color(0.93, 0.82, 0.62), Color(0.93, 0.82, 0.62)]))
 	draw_circle(Vector2(590, 120), 46.0, Color(1.0, 0.93, 0.7, 0.9))
 	# soil with depth bands
-	draw_polygon(PackedVector2Array([Vector2(-40, sy), Vector2(W + 40, sy), Vector2(W + 40, H + 40), Vector2(-40, H + 40)]),
+	draw_polygon(PackedVector2Array([Vector2(-40, sy), Vector2(W + 40, sy), Vector2(W + 40, H + 800), Vector2(-40, H + 800)]),
 		PackedColorArray([Color(0.50, 0.37, 0.24), Color(0.50, 0.37, 0.24), Color(0.20, 0.13, 0.08), Color(0.20, 0.13, 0.08)]))
 	for r in roots:
 		draw_polyline(r, Color(0.33, 0.22, 0.13), 5.0)
@@ -899,7 +899,7 @@ func _draw() -> void:
 		draw_string_outline(font, pp - Vector2(200, 0), String(p["text"]), HORIZONTAL_ALIGNMENT_CENTER, 400.0, 28, 6, Color(0, 0, 0, pc.a * 0.8))
 		draw_string(font, pp - Vector2(200, 0), String(p["text"]), HORIZONTAL_ALIGNMENT_CENTER, 400.0, 28, pc)
 	if damage_flash > 0.0:
-		draw_rect(Rect2(-40, -40, W + 80, H + 80), Color(0.9, 0.1, 0.05, damage_flash * 0.5))
+		draw_rect(Rect2(-40, -40, W + 80, H + 900), Color(0.9, 0.1, 0.05, damage_flash * 0.5))
 
 
 func _draw_soil_ring(center: Vector2, r: float, col: Color, width: float) -> void:
