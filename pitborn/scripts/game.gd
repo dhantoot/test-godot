@@ -106,10 +106,14 @@ var gesture_used: bool = false
 var last_tap_time: float = -10.0
 
 var hud
+## CI smoke test: run with `-- --autoplay` and the larva plays itself.
+var autoplay: bool = false
+var auto_timer: float = 0.0
 
 
 func _ready() -> void:
 	randomize()
+	autoplay = OS.get_cmdline_user_args().has("--autoplay")
 	pit_poly = Pit.pit_polygon()
 	_make_decor()
 	hud = Hud.new()
@@ -149,6 +153,8 @@ func _make_decor() -> void:
 func _start_wave(i: int) -> void:
 	wave_index = i
 	phase = Phase.BANNER
+	if autoplay:
+		print("AUTOPLAY wave %d start, hp %d, eaten %d, escaped %d, perks %s" % [i + 1, hp, eaten_count, escaped_count, str(perks_taken)])
 	var w: Dictionary = WAVES[i]
 	banner_timer = 4.5 if i == 0 else 3.5
 	hud.show_banner("Wave %d" % (i + 1), String(w["tip"]))
@@ -194,6 +200,8 @@ func _finish(won: bool) -> void:
 	var body := "Bugs eaten: %d\nEscaped: %d\nChitin: %d\nWaves cleared: %d of %d\nPerks: %s" % [
 		eaten_count, escaped_count, chitin, wave_index + (1 if won else 0), WAVES.size(), perk_text]
 	hud.show_results("Slice cleared!" if won else "Eaten by the bird", body)
+	if autoplay:
+		print("AUTOPLAY finished, won=%s\n%s" % [str(won), body])
 	_vibrate(120)
 
 
@@ -228,6 +236,8 @@ func _process(delta: float) -> void:
 
 func _update_play(delta: float) -> void:
 	wave_time += delta
+	if autoplay:
+		_autoplay(delta)
 
 	# spawns
 	while not spawn_queue.is_empty() and float(spawn_queue[0]["at"]) <= wave_time:
@@ -669,6 +679,8 @@ func _add_biomass(n: int) -> void:
 		phase = Phase.DRAFT
 		pointer_down = false
 		hud.show_draft(options)
+		if autoplay:
+			_on_perk_chosen.call_deferred(String(options[0]["id"]))
 
 
 func _on_perk_chosen(id: String) -> void:
@@ -1025,3 +1037,28 @@ func _draw_drag_ui() -> void:
 	var font: Font = ThemeDB.fallback_font
 	draw_string_outline(font, c + Vector2(-200, 110), "Drag down + steer", HORIZONTAL_ALIGNMENT_CENTER, 400.0, 26, 6, Color(0, 0, 0, 0.8))
 	draw_string(font, c + Vector2(-200, 110), "Drag down + steer", HORIZONTAL_ALIGNMENT_CENTER, 400.0, 26, Color(1, 1, 1))
+
+
+## Drives the larva for the CI smoke test so every action runs at least once.
+func _autoplay(delta: float) -> void:
+	if clamped != null:
+		pointer_down = true
+		cur_pos = press_pos + Vector2(60.0 * drag_side, 80.0)
+		return
+	auto_timer -= delta
+	if auto_timer > 0.0:
+		return
+	auto_timer = 0.45
+	if not bird.is_empty() and String(bird["state"]) == "warn" and hunker_timer <= 0.0:
+		_hunker()
+		return
+	for b in bugs:
+		if b.in_strike_zone():
+			pointer_down = true
+			press_pos = Vector2(360, 900)
+			cur_pos = press_pos
+			press_time = time - 1.0
+			gesture_used = false
+			return
+	if heat < 2.0:
+		_flick(0)

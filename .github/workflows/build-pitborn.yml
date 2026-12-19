@@ -40,8 +40,10 @@ jobs:
       - name: Import project
         run: timeout 600 "${{ runner.temp }}/godot" --headless --import 2>&1 | tee import.log
 
-      - name: Smoke test (60 s of game time, no input)
-        run: timeout 300 "${{ runner.temp }}/godot" --headless --fixed-fps 60 --quit-after 3600 2>&1 | tee run.log || true
+      - name: Smoke test (the larva plays itself for up to 6 minutes of game time)
+        run: |
+          timeout 300 "${{ runner.temp }}/godot" --headless --fixed-fps 60 --quit-after 21600 -- --autoplay 2>&1 | tee run.log || true
+          grep -q "AUTOPLAY wave 1 start" run.log
 
       - name: Export Windows build
         run: |
