@@ -7,6 +7,8 @@ const Pit = preload("res://scripts/pit.gd")
 const Bug = preload("res://scripts/bug.gd")
 const Perks = preload("res://scripts/perks.gd")
 const Hud = preload("res://scripts/hud.gd")
+const Audio = preload("res://scripts/audio.gd")
+const Settings = preload("res://scripts/settings.gd")
 
 # --- Tuning -------------------------------------------------------------
 const MAX_HP := 5
@@ -45,7 +47,7 @@ const WAVES := [
 		"tip": "A scout that escapes comes back with 3 soldiers."},
 ]
 
-enum Phase { BANNER, PLAY, DRAFT, OVER }
+enum Phase { BANNER, PLAY, DRAFT, OVER, PAUSED }
 
 # --- Run state ----------------------------------------------------------
 var phase: int = Phase.BANNER
@@ -106,9 +108,13 @@ var gesture_used: bool = false
 var last_tap_time: float = -10.0
 
 var hud
+var audio
+var settings
+var paused_from: int = Phase.PLAY
 ## CI smoke test: run with `-- --autoplay` and the larva plays itself.
 var autoplay: bool = false
 var auto_timer: float = 0.0
+var auto_paused: bool = false
 
 
 func _ready() -> void:
@@ -116,11 +122,62 @@ func _ready() -> void:
 	autoplay = OS.get_cmdline_user_args().has("--autoplay")
 	pit_poly = Pit.pit_polygon()
 	_make_decor()
+	settings = Settings.new()
+	settings.load_settings()
+	audio = Audio.new()
+	add_child(audio)
 	hud = Hud.new()
+	hud.settings = settings
+	hud.audio = audio
 	add_child(hud)
 	hud.perk_chosen.connect(_on_perk_chosen)
 	hud.restart_pressed.connect(_on_restart)
+	hud.pause_pressed.connect(_pause)
+	hud.resume_pressed.connect(_resume)
+	hud.settings_changed.connect(_apply_settings)
+	_apply_settings()
+	audio.start_music()
 	_start_wave(0)
+
+
+func _apply_settings() -> void:
+	audio.apply_volumes(settings.master, settings.music, settings.sfx)
+	hud.set_help_visible(settings.show_help)
+
+
+func _pause() -> void:
+	if phase != Phase.PLAY and phase != Phase.BANNER:
+		return
+	paused_from = phase
+	phase = Phase.PAUSED
+	pointer_down = false
+	if clamped != null:
+		_release_clamp("Let go")
+	hud.show_pause()
+
+
+func _resume() -> void:
+	if phase != Phase.PAUSED:
+		return
+	settings.save_settings()
+	hud.hide_pause()
+	pointer_down = false
+	gesture_used = true
+	phase = paused_from
+
+
+func _notification(what: int) -> void:
+	# Pause when the phone's back button is pressed or the app goes to the background.
+	if hud == null or settings == null:
+		return
+	if what == NOTIFICATION_WM_GO_BACK_REQUEST:
+		if phase == Phase.PAUSED:
+			_resume()
+		else:
+			_pause()
+	elif what == NOTIFICATION_APPLICATION_PAUSED or what == NOTIFICATION_APPLICATION_FOCUS_OUT:
+		if not autoplay:
+			_pause()
 
 
 func _make_decor() -> void:
@@ -200,12 +257,14 @@ func _finish(won: bool) -> void:
 	var body := "Bugs eaten: %d\nEscaped: %d\nChitin: %d\nWaves cleared: %d of %d\nPerks: %s" % [
 		eaten_count, escaped_count, chitin, wave_index + (1 if won else 0), WAVES.size(), perk_text]
 	hud.show_results("Slice cleared!" if won else "Eaten by the bird", body)
+	audio.play("win" if won else "lose", 0.0)
 	if autoplay:
 		print("AUTOPLAY finished, won=%s\n%s" % [str(won), body])
 	_vibrate(120)
 
 
 func _on_restart() -> void:
+	settings.save_settings()
 	get_tree().reload_current_scene()
 
 
@@ -222,13 +281,17 @@ func _process(delta: float) -> void:
 			if banner_timer <= 0.0:
 				hud.hide_banner()
 				phase = Phase.PLAY
+				audio.play("wave_start", 0.0)
 		Phase.PLAY:
 			_update_play(delta)
 		_:
 			pass
-	if phase != Phase.DRAFT:
+	if phase != Phase.DRAFT and phase != Phase.PAUSED:
 		_update_fx(delta)
-	position = Vector2(randf_range(-shake, shake), randf_range(-shake, shake)) if shake > 0.1 else Vector2.ZERO
+	if shake > 0.1 and settings.screen_shake:
+		position = Vector2(randf_range(-shake, shake), randf_range(-shake, shake))
+	else:
+		position = Vector2.ZERO
 	var goal: float = float(BAR_GOALS[mini(bar_goal_index, BAR_GOALS.size() - 1)])
 	hud.update_stats(hp, MAX_HP, wave_index + 1, WAVES.size(), chitin, bar_value, goal)
 	queue_redraw()
@@ -316,6 +379,7 @@ func _update_play(delta: float) -> void:
 			b.escape_counted = true
 			escaped_count += 1
 			_popup(Pit.rim(b.side) + Vector2(0, -40), "Escaped", Color(1.0, 0.6, 0.5))
+			audio.play("escape", 0.05)
 			if b.kind == Bug.Kind.SUGAR and not b.is_alarm and not alarm_used:
 				alarm_used = true
 				alarms.append({"t": ALARM_DELAY, "side": b.side})
@@ -329,6 +393,7 @@ func _update_play(delta: float) -> void:
 
 	if phase == Phase.PLAY and _wave_done():
 		if wave_index + 1 < WAVES.size():
+			audio.play("wave_clear", 0.0)
 			_start_wave(wave_index + 1)
 		else:
 			_finish(true)
@@ -351,6 +416,8 @@ func _update_fx(delta: float) -> void:
 			r["hit"] = true
 			antenna_glow = maxf(antenna_glow, float(r["glow"]))
 			_vibrate(int(r["buzz"]))
+			if r.has("sound"):
+				audio.play(String(r["sound"]), 0.12)
 		if float(r["r"]) > float(r["max"]):
 			ripples.remove_at(i)
 
@@ -401,6 +468,12 @@ func _input(event) -> void:
 
 
 func _on_key(code: int) -> void:
+	if code == KEY_ESCAPE or code == KEY_P:
+		if phase == Phase.PAUSED:
+			_resume()
+		else:
+			_pause()
+		return
 	if phase == Phase.OVER and (code == KEY_R or code == KEY_ENTER):
 		_on_restart()
 		return
@@ -420,6 +493,8 @@ func _on_key(code: int) -> void:
 
 
 func _pointer_press(pos: Vector2) -> void:
+	if pos.y < 130.0:
+		return
 	pointer_down = true
 	press_pos = pos
 	cur_pos = pos
@@ -434,13 +509,14 @@ func _pointer_move(pos: Vector2) -> void:
 	var d: Vector2 = pos - press_pos
 	if time - press_time > SWIPE_TIME:
 		return
-	if d.y <= -SWIPE_DIST:
+	var swipe: float = SWIPE_DIST * settings.swipe_scale()
+	if d.y <= -swipe:
 		gesture_used = true
 		var aim: int = 0
 		if absf(d.x) > absf(d.y) * 0.35:
 			aim = 1 if d.x > 0.0 else -1
 		_flick(aim)
-	elif d.y >= SWIPE_DIST * 1.2 and absf(d.y) > absf(d.x):
+	elif d.y >= swipe * 1.2 and absf(d.y) > absf(d.x):
 		gesture_used = true
 		_hunker()
 
@@ -472,8 +548,10 @@ func _flick(aim: int) -> void:
 		return
 	if overheat_timer > 0.0:
 		_popup(Pit.VERTEX + Vector2(0, -110), "Too hot!", Color(1.0, 0.55, 0.2))
+		audio.play("too_hot")
 		return
 	flick_count += 1
+	audio.play("flick", 0.1)
 	heat += 1.0
 	var target = _pick_flick_target(aim)
 	var side: int = aim
@@ -515,8 +593,10 @@ func _pick_flick_target(aim: int):
 func _resolve_flick(h: Dictionary) -> void:
 	var count: int = int(h["count"])
 	var target = h["target"]
+	audio.play("sand_hit", 0.12)
 	if _has("landslide") and count % 4 == 0:
 		_popup(Vector2(360, Pit.SURFACE_Y + 60), "Landslide!", Color(1.0, 0.85, 0.5))
+		audio.play("loose", 0.05, 0.8, 3.0)
 		shake = maxf(shake, 9.0)
 		for b in bugs:
 			if b.on_slope():
@@ -539,6 +619,7 @@ func _resolve_flick(h: Dictionary) -> void:
 
 func _on_knocked(b) -> void:
 	_popup(b.position() + Vector2(0, -40), "Loose!", Color(1.0, 0.9, 0.5))
+	audio.play("loose", 0.1, 1.0 if b.kind == Bug.Kind.SUGAR else 0.85)
 	var dir: Vector2 = (Pit.VERTEX - Pit.rim(b.side)).normalized()
 	for k in 8:
 		grains.append({"p": b.position() + Vector2(randf_range(-10, 10), -4), "v": dir * randf_range(200, 420) + Vector2(0, -200), "life": randf_range(0.3, 0.5)})
@@ -550,6 +631,7 @@ func _overheat() -> void:
 	overheat_timer = OVERHEAT_LOCK
 	_add_dust(Pit.VERTEX.x, DUST_PLUME * _dust_mult(), 120.0)
 	_popup(Pit.VERTEX + Vector2(0, -130), "Overheated!", Color(1.0, 0.45, 0.15))
+	audio.play("overheat", 0.04)
 	_vibrate(80)
 	if bird.is_empty() and bird_cooldown <= 0.0:
 		_start_bird()
@@ -562,6 +644,7 @@ func _hunker() -> void:
 		_release_clamp("Let go")
 	hunker_timer = HUNKER_TIME
 	_vibrate(25)
+	audio.play("hunker", 0.08)
 
 
 func _try_clamp() -> void:
@@ -575,8 +658,10 @@ func _try_clamp() -> void:
 	if best == null:
 		_popup(Pit.VERTEX + Vector2(0, -110), "Snap!", Color(0.8, 0.8, 0.8))
 		_vibrate(10)
+		audio.play("snap_miss", 0.1)
 		return
 	_vibrate(45)
+	audio.play("snap", 0.06, 1.0 if best.kind == Bug.Kind.SUGAR else 0.88)
 	shake = maxf(shake, 5.0)
 	if _has("serrated") and best.kind == Bug.Kind.SUGAR:
 		_popup(Pit.VERTEX + Vector2(0, -110), "Serrated!", Color(1.0, 0.4, 0.4))
@@ -628,6 +713,7 @@ func _update_drag(delta: float) -> void:
 	drag_dust_timer -= delta
 	if drag_dust_timer <= 0.0:
 		drag_dust_timer = 0.5
+		audio.play("thrash", 0.18, 1.0 if b.kind == Bug.Kind.SUGAR else 0.8)
 		_add_dust(Pit.VERTEX.x + randf_range(-60, 60), DUST_DRAG * _dust_mult(), 28.0)
 	if drag_progress >= 1.0:
 		clamped = null
@@ -646,6 +732,7 @@ func _release_clamp(msg: String) -> void:
 	b.grip = b.max_grip
 	b.flash = 0.3
 	_popup(Pit.VERTEX + Vector2(0, -110), msg, Color(1.0, 0.7, 0.5))
+	audio.play("snap_miss", 0.1, 0.8)
 
 
 func _eat(b) -> void:
@@ -660,6 +747,7 @@ func _eat(b) -> void:
 		overheat_timer = 0.0
 		hp = mini(MAX_HP, hp + 1)
 	_popup(Pit.VERTEX + Vector2(0, -80), "+%d biomass" % bio, Color(0.6, 1.0, 0.5))
+	audio.play("gulp", 0.06, 1.0 if b.kind == Bug.Kind.SUGAR else 0.8)
 	_vibrate(60)
 	_add_biomass(bio)
 
@@ -679,6 +767,7 @@ func _add_biomass(n: int) -> void:
 		phase = Phase.DRAFT
 		pointer_down = false
 		hud.show_draft(options)
+		audio.play("perk_open", 0.0)
 		if autoplay:
 			_on_perk_chosen.call_deferred(String(options[0]["id"]))
 
@@ -686,6 +775,7 @@ func _add_biomass(n: int) -> void:
 func _on_perk_chosen(id: String) -> void:
 	perks_taken.append(id)
 	hud.hide_draft()
+	audio.play("perk_pick", 0.0)
 	pointer_down = false
 	gesture_used = true
 	_popup(Vector2(360, 700), Perks.perk_name(id), Color(0.7, 1.0, 0.6))
@@ -696,6 +786,7 @@ func _damage(n: int) -> void:
 	hp -= n
 	damage_flash = 0.45
 	shake = maxf(shake, 14.0)
+	audio.play("hurt", 0.05)
 	_vibrate(150)
 	_popup(Pit.VERTEX + Vector2(0, -150), "-%d HP" % n, Color(1.0, 0.3, 0.3))
 	if hp <= 0:
@@ -717,6 +808,7 @@ func _dust_mult() -> float:
 
 func _start_bird() -> void:
 	bird = {"state": "warn", "timer": BIRD_WARN, "x": 360.0 + randf_range(-80.0, 80.0), "hit": false}
+	audio.play("bird_warn", 0.06)
 	ripples.append({"o": Vector2(float(bird["x"]), Pit.SURFACE_Y + 20.0), "r": 0.0, "speed": 700.0, "w": 9.0,
 		"c": Color(1.0, 0.85, 0.7), "max": 900.0, "hit": false, "glow": 1.0, "buzz": 90})
 	shake = maxf(shake, 6.0)
@@ -752,8 +844,10 @@ func _update_bird(delta: float) -> void:
 
 func _bird_strike() -> void:
 	shake = maxf(shake, 12.0)
+	audio.play("peck", 0.05)
 	if hunker_timer > 0.0:
 		_popup(Pit.VERTEX + Vector2(0, -150), "Safe! +%d" % SURVIVAL_BONUS, Color(0.6, 1.0, 0.9))
+		audio.play("safe", 0.0)
 		_vibrate(40)
 		_add_biomass(SURVIVAL_BONUS)
 		return
@@ -784,6 +878,7 @@ func _spawn_ripple(b) -> void:
 		"hit": false,
 		"glow": 0.55 if sugar else 1.0,
 		"buzz": 12 if sugar else 35,
+		"sound": "ripple_light" if sugar else "ripple_heavy",
 	})
 
 
@@ -805,7 +900,7 @@ func _popup(p: Vector2, text: String, col: Color) -> void:
 
 
 func _vibrate(ms: int) -> void:
-	if ms > 0:
+	if ms > 0 and settings.vibration:
 		Input.vibrate_handheld(ms)
 
 
@@ -1041,6 +1136,15 @@ func _draw_drag_ui() -> void:
 
 ## Drives the larva for the CI smoke test so every action runs at least once.
 func _autoplay(delta: float) -> void:
+	if wave_index == 1 and not auto_paused:
+		# open and close the pause menu once, and change a setting, to exercise it
+		auto_paused = true
+		_pause()
+		settings.sensitivity = 2
+		hud.settings_changed.emit()
+		_resume.call_deferred()
+		print("AUTOPLAY pause menu opened and closed")
+		return
 	if clamped != null:
 		pointer_down = true
 		cur_pos = press_pos + Vector2(60.0 * drag_side, 80.0)

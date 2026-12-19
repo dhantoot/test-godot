@@ -3,6 +3,11 @@ extends CanvasLayer
 
 signal perk_chosen(id: String)
 signal restart_pressed
+signal pause_pressed
+signal resume_pressed
+signal settings_changed
+
+const SENSITIVITY_NAMES := ["Low", "Normal", "High"]
 
 var root: Control
 var stats_label: Label
@@ -16,6 +21,18 @@ var draft_box: VBoxContainer
 var result_layer: ColorRect
 var result_title: Label
 var result_body: Label
+var pause_button: Button
+var pause_layer: ColorRect
+var master_slider: HSlider
+var music_slider: HSlider
+var sfx_slider: HSlider
+var vibration_check: CheckButton
+var shake_check: CheckButton
+var help_check: CheckButton
+var sensitivity_option: OptionButton
+## Set by the game: the settings object and the audio player.
+var settings = null
+var audio = null
 
 
 func _ready() -> void:
@@ -42,7 +59,15 @@ func _ready() -> void:
 	root.add_child(bar)
 
 	stats_label = _label(Vector2(20, 46), Vector2(460, 40), 28, HORIZONTAL_ALIGNMENT_LEFT)
-	wave_label = _label(Vector2(440, 46), Vector2(260, 40), 28, HORIZONTAL_ALIGNMENT_RIGHT)
+	wave_label = _label(Vector2(380, 46), Vector2(220, 40), 28, HORIZONTAL_ALIGNMENT_RIGHT)
+	pause_button = Button.new()
+	pause_button.text = "II"
+	pause_button.position = Vector2(616, 46)
+	pause_button.size = Vector2(84, 72)
+	pause_button.add_theme_font_size_override("font_size", 32)
+	pause_button.focus_mode = Control.FOCUS_NONE
+	pause_button.pressed.connect(_on_pause_button)
+	root.add_child(pause_button)
 	help_label = _label(Vector2(20, 1200), Vector2(680, 70), 20, HORIZONTAL_ALIGNMENT_CENTER)
 	help_label.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
 	help_label.text = "Swipe up: flick sand  |  Hold: clamp, then drag down and steer  |  Double-tap: hide\nKeys: A / D flick, Space hide"
@@ -79,8 +104,153 @@ func _ready() -> void:
 	again.text = "Play again"
 	again.custom_minimum_size = Vector2(420, 100)
 	again.add_theme_font_size_override("font_size", 34)
-	again.pressed.connect(func() -> void: restart_pressed.emit())
+	again.pressed.connect(_on_restart_button)
 	rbox.add_child(again)
+
+	_build_pause_menu()
+
+
+func _build_pause_menu() -> void:
+	pause_layer = _dim_layer()
+	var center := CenterContainer.new()
+	center.set_anchors_preset(Control.PRESET_FULL_RECT)
+	pause_layer.add_child(center)
+	var box := VBoxContainer.new()
+	box.add_theme_constant_override("separation", 14)
+	box.custom_minimum_size = Vector2(600, 0)
+	center.add_child(box)
+	var title := Label.new()
+	title.text = "Paused"
+	title.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
+	title.add_theme_font_size_override("font_size", 52)
+	box.add_child(title)
+
+	master_slider = _slider_row(box, "Master volume")
+	music_slider = _slider_row(box, "Music")
+	sfx_slider = _slider_row(box, "Sound effects")
+	master_slider.value_changed.connect(_on_setting.bind("master"))
+	music_slider.value_changed.connect(_on_setting.bind("music"))
+	sfx_slider.value_changed.connect(_on_setting.bind("sfx"))
+
+	vibration_check = _check_row(box, "Vibration")
+	shake_check = _check_row(box, "Screen shake")
+	help_check = _check_row(box, "Controls help at the bottom")
+	vibration_check.toggled.connect(_on_setting.bind("vibration"))
+	shake_check.toggled.connect(_on_setting.bind("screen_shake"))
+	help_check.toggled.connect(_on_setting.bind("show_help"))
+
+	var sens_label := Label.new()
+	sens_label.text = "Swipe sensitivity"
+	sens_label.add_theme_font_size_override("font_size", 28)
+	box.add_child(sens_label)
+	sensitivity_option = OptionButton.new()
+	for n in SENSITIVITY_NAMES:
+		sensitivity_option.add_item(String(n))
+	sensitivity_option.custom_minimum_size = Vector2(600, 72)
+	sensitivity_option.add_theme_font_size_override("font_size", 28)
+	sensitivity_option.focus_mode = Control.FOCUS_NONE
+	sensitivity_option.item_selected.connect(_on_setting.bind("sensitivity"))
+	box.add_child(sensitivity_option)
+
+	var spacer := Control.new()
+	spacer.custom_minimum_size = Vector2(0, 12)
+	box.add_child(spacer)
+	var resume := _menu_button(box, "Resume")
+	resume.pressed.connect(_on_resume_button)
+	var restart := _menu_button(box, "Restart run")
+	restart.pressed.connect(_on_restart_button)
+
+
+func _on_pause_button() -> void:
+	_tap()
+	pause_pressed.emit()
+
+
+func _on_resume_button() -> void:
+	_tap()
+	resume_pressed.emit()
+
+
+func _on_restart_button() -> void:
+	_tap()
+	restart_pressed.emit()
+
+
+## One handler for every settings control; the bound key names the setting.
+func _on_setting(value, key: String) -> void:
+	if settings == null:
+		return
+	settings.set(key, value)
+	if key != "master" and key != "music":
+		_tap()
+	settings_changed.emit()
+
+
+func _slider_row(box: VBoxContainer, text: String) -> HSlider:
+	var l := Label.new()
+	l.text = text
+	l.add_theme_font_size_override("font_size", 28)
+	box.add_child(l)
+	var sl := HSlider.new()
+	sl.min_value = 0.0
+	sl.max_value = 1.0
+	sl.step = 0.05
+	sl.custom_minimum_size = Vector2(600, 56)
+	sl.focus_mode = Control.FOCUS_NONE
+	box.add_child(sl)
+	return sl
+
+
+func _check_row(box: VBoxContainer, text: String) -> CheckButton:
+	var c := CheckButton.new()
+	c.text = text
+	c.add_theme_font_size_override("font_size", 28)
+	c.custom_minimum_size = Vector2(600, 64)
+	c.focus_mode = Control.FOCUS_NONE
+	box.add_child(c)
+	return c
+
+
+func _menu_button(box: VBoxContainer, text: String) -> Button:
+	var b := Button.new()
+	b.text = text
+	b.custom_minimum_size = Vector2(600, 88)
+	b.add_theme_font_size_override("font_size", 32)
+	b.focus_mode = Control.FOCUS_NONE
+	box.add_child(b)
+	return b
+
+
+func _tap() -> void:
+	if audio != null:
+		audio.play("ui_tap", 0.03)
+
+
+func show_pause() -> void:
+	if settings == null:
+		return
+	master_slider.set_value_no_signal(settings.master)
+	music_slider.set_value_no_signal(settings.music)
+	sfx_slider.set_value_no_signal(settings.sfx)
+	vibration_check.set_pressed_no_signal(settings.vibration)
+	shake_check.set_pressed_no_signal(settings.screen_shake)
+	help_check.set_pressed_no_signal(settings.show_help)
+	sensitivity_option.select(settings.sensitivity)
+	pause_layer.visible = true
+	pause_button.visible = false
+
+
+func hide_pause() -> void:
+	pause_layer.visible = false
+	pause_button.visible = true
+
+
+func set_help_visible(on: bool) -> void:
+	help_label.visible = on
+
+
+func set_pause_button_visible(on: bool) -> void:
+	pause_button.visible = on
 
 
 func _label(pos: Vector2, size: Vector2, font_size: int, align: HorizontalAlignment) -> Label:
@@ -137,6 +307,7 @@ func show_draft(options: Array) -> void:
 		b.text = "%s\n%s" % [p["name"], p["desc"]]
 		b.custom_minimum_size = Vector2(620, 140)
 		b.add_theme_font_size_override("font_size", 26)
+		b.focus_mode = Control.FOCUS_NONE
 		b.pressed.connect(_on_perk_button.bind(String(p["id"])))
 		draft_box.add_child(b)
 	draft_layer.visible = true
@@ -150,7 +321,9 @@ func show_results(title: String, body: String) -> void:
 	result_title.text = title
 	result_body.text = body
 	result_layer.visible = true
+	pause_button.visible = false
 
 
 func _on_perk_button(id: String) -> void:
+	_tap()
 	perk_chosen.emit(id)
