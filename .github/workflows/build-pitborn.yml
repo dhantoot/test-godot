@@ -66,6 +66,9 @@ jobs:
 
   android:
     runs-on: ubuntu-latest
+    # Needs write access only to hand the APK over on a temporary branch.
+    permissions:
+      contents: write
     defaults:
       run:
         working-directory: pitborn
@@ -125,15 +128,20 @@ jobs:
           echo "GODOT_ANDROID_KEYSTORE_DEBUG_PATH=$ks" >> "$GITHUB_ENV"
           echo "GODOT_ANDROID_KEYSTORE_DEBUG_USER=androiddebugkey" >> "$GITHUB_ENV"
           echo "GODOT_ANDROID_KEYSTORE_DEBUG_PASSWORD=android" >> "$GITHUB_ENV"
+          echo "GODOT_ANDROID_KEYSTORE_RELEASE_PATH=$ks" >> "$GITHUB_ENV"
+          echo "GODOT_ANDROID_KEYSTORE_RELEASE_USER=androiddebugkey" >> "$GITHUB_ENV"
+          echo "GODOT_ANDROID_KEYSTORE_RELEASE_PASSWORD=android" >> "$GITHUB_ENV"
 
       - name: Import project
         run: timeout 600 "${{ runner.temp }}/godot" --headless --import 2>&1 | tee import.log
 
-      - name: Export Android APK (debug-signed)
+      - name: Export Android APK (release build, test-signed)
         run: |
+          name="PITBORN_$(TZ=Asia/Manila date +%Y-%m-%d_%H%M).apk"
+          echo "APK_NAME=$name" >> "$GITHUB_ENV"
           mkdir -p build
-          "${{ runner.temp }}/godot" --headless --export-debug "Android" build/PITBORN.apk 2>&1 | tee export.log
-          test -f build/PITBORN.apk
+          "${{ runner.temp }}/godot" --headless --export-release "Android" "build/$name" 2>&1 | tee export.log
+          test -f "build/$name"
           ls -la build
 
       - name: Fail on script errors
@@ -142,8 +150,14 @@ jobs:
             echo "Script errors found"; exit 1
           fi
 
-      - uses: actions/upload-artifact@v4
-        with:
-          name: PITBORN-android
-          path: pitborn/build/PITBORN.apk
-          if-no-files-found: error
+      # The APK is not kept on GitHub: it goes on a short-lived branch that
+      # Claude copies into the project's build folder and then deletes.
+      - name: Hand off APK
+        working-directory: ${{ runner.temp }}
+        run: |
+          mkdir drop && cd drop
+          git init -q -b pitborn-apk-drop
+          cp "$GITHUB_WORKSPACE/pitborn/build/$APK_NAME" .
+          git add "$APK_NAME"
+          git -c user.name="github-actions[bot]" -c user.email="41898282+github-actions[bot]@users.noreply.github.com" commit -q -m "$APK_NAME"
+          git push -q -f "https://x-access-token:${{ secrets.GITHUB_TOKEN }}@github.com/${{ github.repository }}.git" pitborn-apk-drop
