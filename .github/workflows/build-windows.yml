@@ -1,0 +1,54 @@
+name: Build Windows exe
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  GODOT_VERSION: "4.3"
+
+jobs:
+  windows:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Download Godot and export templates
+        working-directory: ${{ runner.temp }}
+        run: |
+          base="https://github.com/godotengine/godot/releases/download/${GODOT_VERSION}-stable"
+          wget -q "$base/Godot_v${GODOT_VERSION}-stable_linux.x86_64.zip"
+          wget -q "$base/Godot_v${GODOT_VERSION}-stable_export_templates.tpz"
+          unzip -q "Godot_v${GODOT_VERSION}-stable_linux.x86_64.zip"
+          mv "Godot_v${GODOT_VERSION}-stable_linux.x86_64" godot
+          chmod +x godot
+          unzip -q "Godot_v${GODOT_VERSION}-stable_export_templates.tpz"
+          dest="$HOME/.local/share/godot/export_templates/${GODOT_VERSION}.stable"
+          mkdir -p "$dest"
+          mv templates/* "$dest/"
+
+      - name: Import project
+        run: timeout 600 "${{ runner.temp }}/godot" --headless --import 2>&1 | tee import.log
+
+      - name: Export Windows build
+        run: |
+          mkdir -p build
+          "${{ runner.temp }}/godot" --headless --export-release "Windows Desktop" build/Sandbox3D.exe 2>&1 | tee export.log
+          test -f build/Sandbox3D.exe
+          ls -la build
+
+      - name: Fail on script errors
+        run: |
+          if grep -E "SCRIPT ERROR|Parse Error|Failed to load script" import.log export.log; then
+            echo "Script errors found"; exit 1
+          fi
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Sandbox3D-windows
+          path: build/Sandbox3D.exe
+          if-no-files-found: error
