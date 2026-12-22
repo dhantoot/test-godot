@@ -136,10 +136,18 @@ CHILD_ABOVE = 200_000   # triangles: simplify bigger meshes in a child process
 
 def _simplify_child(conn):
     try:
-        pts, f, reduction = conn.recv()
+        job = conn.recv()
+        pts, f, reduction = job[:3]
+        want_map = len(job) > 3 and job[3]
         import fast_simplification
-        v2, f2 = fast_simplification.simplify(pts, f, target_reduction=reduction, agg=7)
-        msg = ("ok", np.asarray(v2, np.float32), np.asarray(f2, np.int64))
+        if want_map:
+            v2, f2, coll = fast_simplification.simplify(pts, f, target_reduction=reduction, agg=7,
+                                                        return_collapses=True)
+            v2, f2, mapping = fast_simplification.replay_simplification(pts, f, coll)
+            msg = ("ok", np.asarray(v2, np.float32), np.asarray(f2, np.int64), np.asarray(mapping, np.int64))
+        else:
+            v2, f2 = fast_simplification.simplify(pts, f, target_reduction=reduction, agg=7)
+            msg = ("ok", np.asarray(v2, np.float32), np.asarray(f2, np.int64))
     except BaseException as e:   # noqa: BLE001 - report anything to the parent
         msg = ("error", f"{e.__class__.__name__}: {e}", None)
     try:
@@ -150,7 +158,7 @@ def _simplify_child(conn):
         conn.close()
 
 
-def _simplify_in_child(pts, f, reduction, pr):
+def _simplify_in_child(pts, f, reduction, pr, want_map=False, text=None):
     """The simplifier is one long native call that can't be interrupted and holds the
     interpreter, so the window would freeze and Cancel would wait. In a child process
     the window keeps drawing, and Cancel ends the child at once."""
@@ -165,7 +173,7 @@ def _simplify_in_child(pts, f, reduction, pr):
 
     def feed():   # the mesh goes over in the background, so Cancel works meanwhile
         try:
-            parent.send((pts, f, reduction))
+            parent.send((pts, f, reduction, want_map))
         except OSError:
             pass
     threading.Thread(target=feed, daemon=True, name="simplify-feed").start()
@@ -174,14 +182,14 @@ def _simplify_in_child(pts, f, reduction, pr):
         while True:
             checkpoint()
             if parent.poll(0.1):
-                kind, a, b = parent.recv()
-                if kind != "ok":
-                    raise RuntimeError(a)
-                return a, b
+                msg = parent.recv()
+                if msg[0] != "ok":
+                    raise RuntimeError(msg[1])
+                return msg[1:]
             if not proc.is_alive() and not parent.poll(0.2):
                 raise RuntimeError(f"the simplifying process ended early (code {proc.exitcode})")
-            pr(None, f"Simplifying {len(f):,} triangles to about {int(round(len(f) * (1 - reduction))):,} "
-                     f"({int(time.perf_counter() - t0)} s)")
+            pr(None, (text or f"Simplifying {len(f):,} triangles to about "
+                              f"{int(round(len(f) * (1 - reduction))):,}") + f" ({int(time.perf_counter() - t0)} s)")
     except BaseException:
         proc.terminate()      # Cancel or an error: end the child now
         raise

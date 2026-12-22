@@ -936,8 +936,16 @@ class Proxy:
     maps to its copy with reduce(). The reshape itself is still worked out
     and saved on every original vertex."""
 
-    def __init__(self, verts, tris, target=None):
+    def __init__(self, verts, tris, target=None, progress=None):
         target = PROXY_TARGET if target is None else target
+        if len(tris) > 50_000:
+            try:
+                self._from_simplified(verts, tris, target, progress)
+                return
+            except Exception as e:   # noqa: BLE001 - fall back to the grid
+                if e.__class__.__name__ == "Cancelled":
+                    raise
+                log.warning("Couldn't simplify for the lighter copy (%s); merging on a grid instead", e)
         lo = verts.min(0)
         span = float(np.ptp(verts, 0).max()) or 1.0
         weld = weld_index(verts)
@@ -969,6 +977,30 @@ class Proxy:
             _, first = np.unique(np.sort(t, axis=1), axis=0, return_index=True)
             t = t[np.sort(first)]
         self.tris = t.astype(np.int64)
+        self.weld = np.arange(self.n)
+
+    def _from_simplified(self, verts, tris, target, progress):
+        """The copy made by edge collapses (as Compress does): a clean surface with no
+        holes or folds, and each copy vertex stands for the originals collapsed into it."""
+        from .lowpoly import _simplify_in_child
+        from .progress import ensure
+        weld = weld_index(verts)
+        nw = int(weld.max()) + 1
+        first = np.zeros(nw, np.int64)
+        first[weld[::-1]] = np.arange(len(weld))[::-1]
+        pts = verts[first].astype(np.float32)
+        f = weld[tris]
+        f = f[(f[:, 0] != f[:, 1]) & (f[:, 1] != f[:, 2]) & (f[:, 0] != f[:, 2])].astype(np.int32)
+        reduction = max(0.0, 1.0 - target / max(len(f), 1))
+        _, pf, mapping = _simplify_in_child(pts, f, reduction, ensure(progress), want_map=True,
+                                            text="Making a lighter copy for the 3D view")
+        self.idx = np.asarray(mapping, np.int64)[weld]
+        self.n = int(self.idx.max()) + 1
+        self.count = np.maximum(np.bincount(self.idx, minlength=self.n).astype(np.float64), 1)
+        self.cell = 0.0
+        t = np.asarray(pf, np.int64)
+        t = t[(t[:, 0] != t[:, 1]) & (t[:, 1] != t[:, 2]) & (t[:, 0] != t[:, 2])]
+        self.tris = t
         self.weld = np.arange(self.n)
 
     def reduce(self, verts):

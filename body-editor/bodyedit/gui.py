@@ -134,6 +134,26 @@ class ImageView(QtWidgets.QLabel):
 _SHADER = None
 
 
+def view_normals(pts, faces):
+    """Smooth vertex normals weighted by face area, with vertices at the same spot
+    (texture seams) sharing one normal."""
+    pts = np.asarray(pts, np.float64)
+    f = np.asarray(faces, np.int64)
+    if len(f) == 0:
+        return np.zeros(pts.shape, np.float32)
+    fn = np.cross(pts[f[:, 1]] - pts[f[:, 0]], pts[f[:, 2]] - pts[f[:, 0]])   # length = 2 x area
+    from .measure import weld_index
+    w = weld_index(pts)
+    nw = int(w.max()) + 1
+    acc = np.zeros((nw, 3))
+    for k in range(3):
+        for c in range(3):
+            acc[:, c] += np.bincount(w[f[:, k]], weights=fn[:, c], minlength=nw)
+    n = acc[w]
+    n /= np.maximum(np.linalg.norm(n, axis=1, keepdims=True), 1e-20)
+    return n.astype(np.float32)
+
+
 RIG_DENSE_ABOVE = 300_000   # triangles: suggest Compress before Auto-rig
 
 
@@ -421,14 +441,19 @@ class View3D(QtWidgets.QWidget):
         pts = np.stack([x, -z, u], 1).astype(np.float32)
         c = pts.mean(0)
         pts -= c
+        md = gl.MeshData(vertexes=pts, faces=faces)
+        # our own smooth normals, weighted by face area: tiny folded faces in the light preview
+        # copy of a dense model no longer show as dark specks (and it's much faster than
+        # pyqtgraph's per-vertex loop)
+        md._vertexNormals = view_normals(pts, faces)
         if self.mesh is None:
-            self.mesh = gl.GLMeshItem(vertexes=pts, faces=faces, smooth=True,
+            self.mesh = gl.GLMeshItem(meshdata=md, smooth=True,
                                       shader=_studio_shader(), color=(0.66, 0.72, 0.86, 1.0), drawEdges=False)
             self.view.addItem(self.mesh)
             hgt = float(np.ptp(u))
             self.view.setCameraPosition(distance=hgt * 1.5, elevation=8, azimuth=-90)
         else:
-            self.mesh.setMeshData(vertexes=pts, faces=faces)
+            self.mesh.setMeshData(meshdata=md)
         for it in self.lines:
             self.view.removeItem(it)
         self.lines = []

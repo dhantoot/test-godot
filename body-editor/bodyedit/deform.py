@@ -218,3 +218,4 @@ def leg_sides(x, t, tris, cx, crotch_t, height, iters=400):
     rest = below & np.isnan(side)
     side[rest] = (x[rest] > cx).astype(float)
     return side
+

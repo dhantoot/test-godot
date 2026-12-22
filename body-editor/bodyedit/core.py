@@ -57,15 +57,17 @@ class Session:
             if len(self.tris) > M.PROXY_ABOVE:
                 pr.sub(0, 0.45)(0.9, "Making a lighter copy for measuring")
                 t1 = time.perf_counter()
-                self.proxy = M.Proxy(self.rest, self.tris)
+                self.proxy = M.Proxy(self.rest, self.tris, progress=pr.sub(0.4, 0.45))
                 if self.proxy.n > 0.8 * len(self.rest):
                     log.info("The lighter copy saves little here (%d of %d vertices); using the full mesh",
                              self.proxy.n, len(self.rest))
                     self.proxy = None
                 if self.proxy is not None:
                     log.info("Dense mesh: measuring and showing a lighter copy (%d vertices, %d triangles, "
-                             "grid %.4g) made in %.2f s; the reshape is still applied to every vertex",
-                             self.proxy.n, len(self.proxy.tris), self.proxy.cell, time.perf_counter() - t1)
+                             "grid %s) made in %.2f s; the reshape is still applied to every vertex",
+                             self.proxy.n, len(self.proxy.tris),
+                             "%.4g" % self.proxy.cell if self.proxy.cell else "none, edge collapses",
+                             time.perf_counter() - t1)
             self.prepare(pr.sub(0.45, 1.0))
 
     def _log_scene(self):
