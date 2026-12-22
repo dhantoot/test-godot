@@ -381,6 +381,21 @@ class View3D(QtWidgets.QWidget):
                 self.view.addItem(self.bones)
 
 
+class TargetSpin(QtWidgets.QDoubleSpinBox):
+    """A Target px box: the mouse wheel only changes it while it has focus,
+    so scrolling the table never reshapes the model by accident."""
+
+    def __init__(self):
+        super().__init__()
+        self.setFocusPolicy(QtCore.Qt.StrongFocus)
+
+    def wheelEvent(self, e):
+        if self.hasFocus():
+            super().wheelEvent(e)
+        else:
+            e.ignore()
+
+
 # -------------------------------------------------------------- the window
 class Window(QtWidgets.QMainWindow):
     def __init__(self):
@@ -427,6 +442,7 @@ class Window(QtWidgets.QMainWindow):
         self.angle.setRange(10, 80)
         self.angle.setValue(45)
         self.angle.setSuffix("°")
+        self.angle.setKeyboardTracking(False)
         self.angle.valueChanged.connect(self.reload_frame)
         tb.addWidget(self.angle)
 
@@ -484,11 +500,13 @@ class Window(QtWidgets.QMainWindow):
             it = QtWidgets.QTableWidgetItem("–")
             self.now_items[n] = it
             self.table.setItem(i, 3, it)
-            sp = QtWidgets.QDoubleSpinBox()
+            sp = TargetSpin()
             sp.setRange(0, 4000)
             sp.setDecimals(0)
+            # typing doesn't apply anything; Enter or clicking elsewhere does (and the arrows)
             sp.setKeyboardTracking(False)
             sp.valueChanged.connect(lambda v, n=n: self.target_changed(n, v))
+            sp.editingFinished.connect(lambda n=n, sp=sp: (sp.interpretText(), self.target_changed(n, sp.value())))
             self.spins[n] = sp
             self.table.setCellWidget(i, 4, sp)
             sl = QtWidgets.QSlider(QtCore.Qt.Horizontal)
@@ -531,6 +549,7 @@ class Window(QtWidgets.QMainWindow):
         self.max_change.setRange(5, 200)
         self.max_change.setValue(40)
         self.max_change.setSuffix(" %")
+        self.max_change.setKeyboardTracking(False)
         self.max_change.setToolTip("Bands that would need a bigger change than this stop at the limit,\n"
                                    "so one odd number can't crush or blow up a part of the body")
         self.max_change.valueChanged.connect(self.option_changed)
@@ -1121,6 +1140,8 @@ class Window(QtWidgets.QMainWindow):
     def target_changed(self, n, v):
         if self._building or not self.session:
             return
+        if abs(self.targets.get(n, -1.0) - float(v)) < 0.5:
+            return   # nothing changed (e.g. Enter pressed again)
         self.targets[n] = float(v)
         cur = self.session.base.widths.get(n, 0)
         self._building = True
