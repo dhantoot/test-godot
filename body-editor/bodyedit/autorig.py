@@ -1,0 +1,543 @@
+"""Basic auto-rig for a humanoid with no skeleton (optional fallback).
+
+Joints are placed from the silhouette landmarks the measuring step already
+finds (crotch, armpits, neck, leg centre lines, arm direction). Weights come
+from the distance to each bone, limited to the body part the vertex belongs
+to, then smoothed over the mesh so joints bend softly. Bone names follow
+Mixamo's, so Godot's and Unity's humanoid mapping picks them up.
+"""
+from __future__ import annotations
+
+import os
+import random
+from dataclasses import dataclass
+
+import numpy as np
+
+from . import fbx_io, xform
+from .bands import REF_HEIGHT
+from .fbx_io import FBXArray, Node, Prop, add, arr
+from .measure import runs
+
+P = "mixamorig:"
+
+
+@dataclass
+class Rig:
+    names: list
+    parents: list
+    joints: np.ndarray       # (J,3) world
+    leaf: list               # True for end joints (no skin)
+    is_arm: list
+    idx: np.ndarray          # (N,4)
+    w: np.ndarray            # (N,4)
+
+
+def _slab(mask_sel, t, t0, half):
+    return mask_sel & (np.abs(t - t0) < half)
+
+
+def build(session) -> Rig:
+    m = session.base
+    fr = session.frame
+    verts = session.rest
+    x, u, z = fr.split(verts)
+    H = m.height
+    t = (m.top - u) / H
+    cx = float(m.col_to_x(m.cx))
+    arm = session.base.arm_w if session.base.arm_w is not None else np.zeros(len(verts))
+    body = arm < 0.5
+    tc = (m.crotch_pct or 50.0) / 100.0
+
+    def zmid(sel):
+        if sel.sum() < 3:
+            return float(np.median(z[body])) if body.any() else 0.0
+        return float(0.5 * (z[sel].min() + z[sel].max()))
+
+    def tz(tt, sel=body):
+        return zmid(_slab(sel, t, tt, 0.015))
+
+    def leg_x(tt, side):
+        r = int(np.clip(tt * REF_HEIGHT, 0, len(m.leg_centre) - 1))
+        return float(m.col_to_x(m.leg_centre[r, 0 if side < 0 else 1]))
+
+    # neck: narrowest whole-silhouette row between 8 % and 17 %
+    best = None
+    for r in range(int(0.08 * REF_HEIGHT), int(0.17 * REF_HEIGHT)):
+        rr = runs(m.full[r])
+        c = int(round(m.cx))
+        ins = rr[(rr[:, 0] <= c) & (rr[:, 1] >= c)]
+        if len(ins):
+            wd = ins[0, 1] - ins[0, 0]
+            if best is None or wd < best[0]:
+                best = (wd, r)
+    tn = (best[1] / REF_HEIGHT) if best else 0.13
+
+    J = {}
+    order = []
+
+    def put(name, parent, tt, xx, zz, leaf=False, is_arm=False):
+        J[name] = (parent, np.array([xx, m.top - tt * H, zz]), leaf, is_arm)
+        order.append(name)
+
+    # heights follow a Mixamo-rigged reference figure, relative to the crotch
+    put("Hips", None, tc - 0.085, cx, tz(tc - 0.085))
+    put("Spine", "Hips", tc - 0.14, cx, tz(tc - 0.14))
+    put("Spine1", "Spine", tc - 0.20, cx, tz(tc - 0.20))
+    put("Spine2", "Spine1", (tc - 0.20 + tn + 0.03) / 2, cx, tz((tc - 0.20 + tn + 0.03) / 2))
+    put("Neck", "Spine2", tn + 0.025, cx, tz(tn + 0.025))
+    put("Head", "Neck", tn - 0.02, cx, tz(tn - 0.02))
+    put("HeadTop_End", "Head", 0.0, cx, tz(0.03), leaf=True)
+
+    # which way the character faces: the feet point forward
+    feet = body & (t > 0.94)
+    if feet.sum() > 5:
+        za = zmid(_slab(body, t, 0.955, 0.01))
+        facing = 1.0 if (z[feet].max() - za) >= (za - z[feet].min()) else -1.0
+    else:
+        facing = 1.0
+    left_sign = float(np.sign(np.cross(fr.axis_vec("up"), fr.axis_vec("depth") * facing) @ fr.axis_vec("lat")))
+    for side in (-1, 1):
+        sname = "Left" if side == left_sign else "Right"
+        sel_arm = (arm >= 0.5) & ((x - cx) * side > 0)
+        put(sname + "Shoulder", "Spine2", tn + 0.05, cx + side * 0.025 * H, tz(tn + 0.05))
+        if sel_arm.sum() > 20:
+            a = verts[sel_arm]
+            ap = m.armpit_row[0 if side < 0 else 1]
+            t_ap = (ap / REF_HEIGHT) if ap else 0.22
+            base = fr.join(np.array([cx]), np.array([m.top - t_ap * H]), np.array([tz(t_ap)]))[0]
+            d = np.linalg.norm(a - base, axis=1)
+            tip = a[np.argmax(d)]
+            ax = tip - base
+            ax /= np.linalg.norm(ax)
+            lam = (a - base) @ ax
+            lo, hi = np.percentile(lam, 1.5), lam.max()
+
+            def at(f, width=0.04):
+                sel = np.abs(lam - (lo + f * (hi - lo))) < width * (hi - lo)
+                if sel.sum() < 3:
+                    return base + ax * (lo + f * (hi - lo))
+                return a[sel].mean(0)
+
+            for name, f, parent, leaf in (("Arm", 0.06, "Shoulder", False), ("ForeArm", 0.42, "Arm", False),
+                                          ("Hand", 0.74, "ForeArm", False), ("HandEnd", 0.99, "Hand", True)):
+                p3 = at(f)
+                px_, pu_, pz_ = fr.split(p3[None])
+                J[sname + name] = (sname + parent, np.array([px_[0], pu_[0], pz_[0]]), leaf, True)
+                order.append(sname + name)
+        # legs
+        sel_leg = body & ((x - cx) * side > 0) & (t > tc)
+        tk = tc + 0.377 * (1 - tc)
+        put(sname + "UpLeg", "Hips", tc - 0.05, leg_x(tc + 0.03, side), tz(tc - 0.05))
+        put(sname + "Leg", sname + "UpLeg", tk, leg_x(tk, side), zmid(_slab(sel_leg, t, tk, 0.012)))
+        ankle_z = zmid(_slab(sel_leg, t, 0.943, 0.01))
+        put(sname + "Foot", sname + "Leg", 0.943, leg_x(0.943, side), ankle_z)
+        foot = sel_leg & (t > 0.94)
+        if foot.sum() > 5:
+            fwd = (z[foot].max() - ankle_z) if facing > 0 else (z[foot].min() - ankle_z)
+        else:
+            fwd = 0.05 * H * facing
+        put(sname + "ToeBase", sname + "Foot", 0.985, leg_x(0.985, side), ankle_z + 0.6 * fwd)
+        put(sname + "Toe_End", sname + "ToeBase", 0.995, leg_x(0.99, side), ankle_z + 0.95 * fwd, leaf=True)
+
+    names = order
+    index = {n: i for i, n in enumerate(names)}
+    parents = [index[J[n][0]] if J[n][0] else -1 for n in names]
+    joints = np.array([fr.join(np.array([J[n][1][0]]), np.array([J[n][1][1]]), np.array([J[n][1][2]]))[0]
+                       for n in names])
+    leaf = [J[n][2] for n in names]
+    is_arm = [J[n][3] for n in names]
+    idx, w = _weights(session, names, parents, joints, leaf, is_arm, cx, tc, t, x)
+    return Rig([P + n for n in names], parents, joints, leaf, is_arm, idx, w)
+
+
+def _seg_dist(p, a, b):
+    ab = b - a
+    L2 = max(float(ab @ ab), 1e-12)
+    s = np.clip(((p - a) @ ab) / L2, 0, 1)
+    return np.linalg.norm(p - (a + s[:, None] * ab), axis=1)
+
+
+def _weights(session, names, parents, joints, leaf, is_arm, cx, tc, t, x):
+    verts = session.rest
+    n = len(verts)
+    arm = session.arm_soft
+    kids = {i: [] for i in range(len(names))}
+    for i, p in enumerate(parents):
+        if p >= 0:
+            kids[p].append(i)
+    skinned = [i for i in range(len(names)) if not leaf[i]]
+    W = np.zeros((n, len(names)))
+    H = session.base.height
+    for i in skinned:
+        a = joints[i]
+        b = joints[kids[i][0]] if kids[i] else a
+        if names[i] == "Hips":
+            b = joints[names.index("Spine")]
+        d = _seg_dist(verts, a, b) / H
+        w = 1.0 / (d * d + 1e-4) ** 2
+        nm = names[i]
+        side = 1 if nm.startswith("Left") else (-1 if nm.startswith("Right") else 0)
+        lat = (x - cx)
+        if is_arm[i]:
+            allow = (arm > 0.02) & (lat * side > 0)
+        elif nm.endswith(("UpLeg", "Leg", "Foot", "ToeBase")):
+            allow = (arm < 0.98) & (lat * side >= -0.01 * H) & (t > tc - 0.08)
+        elif nm.endswith("Shoulder"):
+            allow = (lat * side > -0.01 * H) & (t < tc - 0.1)
+        else:
+            allow = (arm < 0.98) & (t < tc + 0.06)
+        W[:, i] = np.where(allow, w, 0.0)
+    # arm vertices: keep them on arm bones; body vertices on body bones
+    arm_cols = np.array(is_arm)
+    W[:, arm_cols] *= np.clip(arm, 0, 1)[:, None] + 1e-6
+    W[:, ~arm_cols] *= np.clip(1 - arm, 0, 1)[:, None] + 1e-6
+    W = _top_k(W, 3)
+    tot = W.sum(1, keepdims=True)
+    W = np.where(tot > 0, W / np.maximum(tot, 1e-12), 0)
+    # vertices nothing claimed go to the nearest joint
+    empty = tot[:, 0] <= 0
+    if empty.any():
+        nearest = np.argmin(np.linalg.norm(verts[empty, None] - joints[None, skinned], axis=2), axis=1)
+        W[np.nonzero(empty)[0], np.array(skinned)[nearest]] = 1.0
+    W = _smooth_weights(W, session.tris, iters=6, weld=session.weld)
+    W = _top_k(W, 4)
+    W /= np.maximum(W.sum(1, keepdims=True), 1e-12)
+    order = np.argsort(-W, axis=1)[:, :4]
+    wv = np.take_along_axis(W, order, 1)
+    idx = np.where(wv > 1e-4, order, -1)
+    wv = np.where(idx >= 0, wv, 0)
+    wv /= np.maximum(wv.sum(1, keepdims=True), 1e-12)
+    return idx, wv
+
+
+def _top_k(W, k):
+    if W.shape[1] <= k:
+        return W
+    thr = -np.partition(-W, k - 1, axis=1)[:, k - 1:k]
+    return np.where(W >= thr, W, 0)
+
+
+def _smooth_weights(W, tris, iters, weld=None):
+    if len(tris) == 0:
+        return W
+    if weld is not None:
+        nw = int(weld.max()) + 1
+        cnt = np.bincount(weld, minlength=nw).astype(float)[:, None]
+        Ww = np.zeros((nw, W.shape[1]))
+        np.add.at(Ww, weld, W)
+        Ww /= np.maximum(cnt, 1)
+        return _smooth_weights(Ww, weld[tris], iters)[weld]
+    e = np.concatenate([tris[:, [0, 1]], tris[:, [1, 2]], tris[:, [2, 0]]])
+    a, b = e[:, 0], e[:, 1]
+    n = len(W)
+    deg = np.bincount(np.concatenate([a, b]), minlength=n).astype(float)[:, None]
+    for _ in range(iters):
+        acc = np.zeros_like(W)
+        np.add.at(acc, a, W[b])
+        np.add.at(acc, b, W[a])
+        W = np.where(deg > 0, 0.5 * W + 0.5 * acc / np.maximum(deg, 1), W)
+    return W
+
+
+# ============================================================ FBX writing
+def _new_id(used):
+    while True:
+        v = random.getrandbits(62) + 1000
+        if v not in used:
+            used.add(v)
+            return v
+
+
+def _p70(node, entries):
+    p = add(node, "Properties70")
+    for e in entries:
+        add(p, "P", *e)
+    return p
+
+
+def _definitions_add(doc, counts):
+    d = doc.root.find("Definitions")
+    if d is None:
+        return
+    total = 0
+    for ot in d.find_all("ObjectType"):
+        name = ot.props[0].get()
+        if name in counts:
+            c = ot.find("Count")
+            c.props[0].value = int(c.props[0].value) + counts.pop(name)
+    for name, c in counts.items():
+        ot = add(d, "ObjectType", name)
+        add(ot, "Count", fbx_io.I(c))
+    for ot in d.find_all("ObjectType"):
+        total += int(ot.find("Count").props[0].value)
+    cnt = d.find("Count")
+    if cnt is not None:
+        cnt.props[0].value = total
+
+
+def new_document(up_axis=1, unit_scale=1.0) -> fbx_io.FBXDocument:
+    root = Node("")
+    hdr = add(root, "FBXHeaderExtension")
+    add(hdr, "FBXHeaderVersion", fbx_io.I(1003))
+    add(hdr, "FBXVersion", fbx_io.I(7400))
+    add(hdr, "EncryptionType", fbx_io.I(0))
+    ts = add(hdr, "CreationTimeStamp")
+    for k, v in (("Version", 1000), ("Year", 1970), ("Month", 1), ("Day", 1), ("Hour", 10), ("Minute", 0),
+                 ("Second", 0), ("Millisecond", 0)):
+        add(ts, k, fbx_io.I(v))
+    add(hdr, "Creator", "Body Shape Editor")
+    add(root, "FileId", fbx_io.FILE_ID)
+    add(root, "CreationTime", fbx_io.TIME_ID)
+    add(root, "Creator", "Body Shape Editor")
+    gs = add(root, "GlobalSettings")
+    add(gs, "Version", fbx_io.I(1000))
+    front = 2 if up_axis == 1 else 1
+    _p70(gs, [
+        ("UpAxis", "int", "Integer", "", fbx_io.I(up_axis)), ("UpAxisSign", "int", "Integer", "", fbx_io.I(1)),
+        ("FrontAxis", "int", "Integer", "", fbx_io.I(front)),
+        ("FrontAxisSign", "int", "Integer", "", fbx_io.I(1 if up_axis == 1 else -1)),
+        ("CoordAxis", "int", "Integer", "", fbx_io.I(0)), ("CoordAxisSign", "int", "Integer", "", fbx_io.I(1)),
+        ("OriginalUpAxis", "int", "Integer", "", fbx_io.I(-1)),
+        ("OriginalUpAxisSign", "int", "Integer", "", fbx_io.I(1)),
+        ("UnitScaleFactor", "double", "Number", "", float(unit_scale)),
+        ("OriginalUnitScaleFactor", "double", "Number", "", float(unit_scale)),
+    ])
+    docs = add(root, "Documents")
+    add(docs, "Count", fbx_io.I(1))
+    dn = add(docs, "Document", fbx_io.L(1000000), "", "Scene")
+    _p70(dn, [("SourceObject", "object", "", ""), ("ActiveAnimStackName", "KString", "", "", "")])
+    add(dn, "RootNode", fbx_io.L(0))
+    add(root, "References")
+    d = add(root, "Definitions")
+    add(d, "Version", fbx_io.I(100))
+    add(d, "Count", fbx_io.I(1))
+    ot = add(d, "ObjectType", "GlobalSettings")
+    add(ot, "Count", fbx_io.I(1))
+    add(root, "Objects")
+    add(root, "Connections")
+    takes = add(root, "Takes")
+    add(takes, "Current", "")
+    return fbx_io.FBXDocument(root, 7400, True)
+
+
+def _vertex_normals(v, polys):
+    n = np.zeros_like(v)
+    for poly in polys:
+        ids = [p[0] for p in poly]
+        a, b, c = v[ids[0]], v[ids[1]], v[ids[2]]
+        n[ids] += np.cross(b - a, c - a)
+    n /= np.maximum(np.linalg.norm(n, axis=1, keepdims=True), 1e-12)
+    return n
+
+
+def obj_to_fbx(sc, up_axis):
+    """Give an OBJ scene an FBX document holding the same mesh (UVs, normals,
+    materials, diffuse textures), so a rig can be attached and saved."""
+    from .scene import obj_details
+    det = obj_details(sc)
+    part = sc.parts[0]
+    v = part.local
+    hgt = float(np.ptp(v[:, up_axis])) if len(v) else 1.0
+    unit = 100.0 if hgt < 10 else 1.0  # metres -> tell importers; Tripo exports metres
+    doc = new_document(up_axis, unit)
+    objs, conns = doc.objects(), doc.connections()
+    used = set()
+    gid, mid = _new_id(used), _new_id(used)
+    name = part.name or "Body"
+    g = add(objs, "Geometry", fbx_io.L(gid), fbx_io.make_name(doc, name, "Geometry"), "Mesh")
+    add(g, "Properties70")
+    add(g, "GeometryVersion", fbx_io.I(124))
+    add(g, "Vertices", FBXArray("d", value=v.reshape(-1)))
+    pvi = []
+    for poly in det["polys"]:
+        ids = [p[0] for p in poly]
+        pvi.extend(ids[:-1] + [~ids[-1]])
+    add(g, "PolygonVertexIndex", FBXArray("i", value=np.array(pvi)))
+    layer_elems = []
+    # normals
+    if len(det["normals"]) and all(p[2] >= 0 for poly in det["polys"] for p in poly):
+        nrm = np.array([det["normals"][p[2]] for poly in det["polys"] for p in poly])
+    else:
+        vn = _vertex_normals(v, det["polys"])
+        nrm = np.array([vn[p[0]] for poly in det["polys"] for p in poly])
+    le = add(g, "LayerElementNormal", fbx_io.I(0))
+    add(le, "Version", fbx_io.I(101))
+    add(le, "Name", "")
+    add(le, "MappingInformationType", "ByPolygonVertex")
+    add(le, "ReferenceInformationType", "Direct")
+    add(le, "Normals", FBXArray("d", value=nrm.reshape(-1)))
+    layer_elems.append("LayerElementNormal")
+    if len(det["uvs"]) and all(p[1] >= 0 for poly in det["polys"] for p in poly):
+        uvi = np.array([p[1] for poly in det["polys"] for p in poly])
+        le = add(g, "LayerElementUV", fbx_io.I(0))
+        add(le, "Version", fbx_io.I(101))
+        add(le, "Name", "UVMap")
+        add(le, "MappingInformationType", "ByPolygonVertex")
+        add(le, "ReferenceInformationType", "IndexToDirect")
+        add(le, "UV", FBXArray("d", value=det["uvs"].reshape(-1)))
+        add(le, "UVIndex", FBXArray("i", value=uvi))
+        layer_elems.append("LayerElementUV")
+    le = add(g, "LayerElementMaterial", fbx_io.I(0))
+    add(le, "Version", fbx_io.I(101))
+    add(le, "Name", "")
+    add(le, "MappingInformationType", "ByPolygon")
+    add(le, "ReferenceInformationType", "IndexToDirect")
+    add(le, "Materials", FBXArray("i", value=np.array(det["mats"] or [0])))
+    layer_elems.append("LayerElementMaterial")
+    lay = add(g, "Layer", fbx_io.I(0))
+    add(lay, "Version", fbx_io.I(100))
+    for t in layer_elems:
+        e = add(lay, "LayerElement")
+        add(e, "Type", t)
+        add(e, "TypedIndex", fbx_io.I(0))
+    mdl = add(objs, "Model", fbx_io.L(mid), fbx_io.make_name(doc, name, "Model"), "Mesh")
+    add(mdl, "Version", fbx_io.I(232))
+    _p70(mdl, [("DefaultAttributeIndex", "int", "Integer", "", fbx_io.I(0))])
+    add(mdl, "Shading", Prop("C", 1))
+    add(mdl, "Culling", "CullingOff")
+    add(conns, "C", "OO", fbx_io.L(mid), fbx_io.L(0))
+    add(conns, "C", "OO", fbx_io.L(gid), fbx_io.L(mid))
+    counts = {"Geometry": 1, "Model": 1, "Material": 0, "Texture": 0, "Video": 0}
+    obj_dir = os.path.dirname(os.path.abspath(sc.path))
+    for mname in det["mat_names"]:
+        matid = _new_id(used)
+        mt = add(objs, "Material", fbx_io.L(matid), fbx_io.make_name(doc, mname, "Material"), "")
+        add(mt, "Version", fbx_io.I(102))
+        add(mt, "ShadingModel", "phong")
+        add(mt, "MultiLayer", fbx_io.I(0))
+        _p70(mt, [("DiffuseColor", "Color", "", "A", 0.8, 0.8, 0.8)])
+        add(conns, "C", "OO", fbx_io.L(matid), fbx_io.L(mid))
+        counts["Material"] += 1
+        tex = det["textures"].get(mname)
+        if tex:
+            full = tex if os.path.isabs(tex) else os.path.join(obj_dir, tex)
+            tid, vid = _new_id(used), _new_id(used)
+            base = os.path.basename(tex)
+            vd = add(objs, "Video", fbx_io.L(vid), fbx_io.make_name(doc, base, "Video"), "Clip")
+            add(vd, "Type", "Clip")
+            _p70(vd, [("Path", "KString", "XRefUrl", "", full)])
+            add(vd, "UseMipMap", fbx_io.I(0))
+            add(vd, "Filename", full)
+            add(vd, "RelativeFilename", tex)
+            tx = add(objs, "Texture", fbx_io.L(tid), fbx_io.make_name(doc, base, "Texture"), "")
+            add(tx, "Type", "TextureVideoClip")
+            add(tx, "Version", fbx_io.I(202))
+            add(tx, "TextureName", fbx_io.make_name(doc, base, "Texture"))
+            add(tx, "Media", fbx_io.make_name(doc, base, "Video"))
+            add(tx, "FileName", full)
+            add(tx, "RelativeFilename", tex)
+            add(conns, "C", "OP", fbx_io.L(tid), fbx_io.L(matid), "DiffuseColor")
+            add(conns, "C", "OO", fbx_io.L(vid), fbx_io.L(tid))
+            counts["Texture"] += 1
+            counts["Video"] += 1
+    _definitions_add(doc, {k: c for k, c in counts.items() if c})
+    sc.doc = doc
+    sc.kind = "fbx"
+    part.geom, part.model = g, mdl
+    part.node_matrix = np.eye(4)
+    from .scene import FBXIndex
+    sc.ix = FBXIndex(doc)
+    return sc
+
+
+def attach(sc, rig: Rig, world_verts, joints=None):
+    """Add rig's skeleton and skin to a freshly loaded scene (FBX or OBJ)."""
+    if sc.kind == "obj":
+        from .measure import choose_frame
+        fr = choose_frame(sc.world_vertices())
+        obj_to_fbx(sc, fr.up)
+    doc = sc.doc
+    joints = rig.joints if joints is None else joints
+    objs, conns = doc.objects(), doc.connections()
+    used = set()
+    for c in objs.children:
+        if c.props:
+            used.add(c.props[0].get())
+    ids = [_new_id(used) for _ in rig.names]
+    gl = []
+    for i, name in enumerate(rig.names):
+        g = np.eye(4)
+        g[:3, 3] = joints[i]
+        gl.append(g)
+    size = float(np.ptp(world_verts, axis=0).max()) * 0.02
+    for i, name in enumerate(rig.names):
+        aid = _new_id(used)
+        at = add(objs, "NodeAttribute", fbx_io.L(aid), fbx_io.make_name(doc, name, "NodeAttribute"), "LimbNode")
+        _p70(at, [("Size", "double", "Number", "", size)])
+        add(at, "TypeFlags", "Skeleton")
+        p = rig.parents[i]
+        local = joints[i] - (joints[p] if p >= 0 else 0)
+        md = add(objs, "Model", fbx_io.L(ids[i]), fbx_io.make_name(doc, name, "Model"), "LimbNode")
+        add(md, "Version", fbx_io.I(232))
+        _p70(md, [("Lcl Translation", "Lcl Translation", "", "A", *[float(v) for v in local]),
+                  ("InheritType", "enum", "", "", fbx_io.I(1)),
+                  ("DefaultAttributeIndex", "int", "Integer", "", fbx_io.I(0))])
+        add(md, "Shading", Prop("C", 1))
+        add(md, "Culling", "CullingOff")
+        add(conns, "C", "OO", fbx_io.L(aid), fbx_io.L(ids[i]))
+        add(conns, "C", "OO", fbx_io.L(ids[i]), fbx_io.L(ids[p] if p >= 0 else 0))
+    offs, _ = sc.offsets()
+    n_clusters = 0
+    pose_id = _new_id(used)
+    pose = add(objs, "Pose", fbx_io.L(pose_id), fbx_io.make_name(doc, "BindPose", "Pose"), "BindPose")
+    add(pose, "Type", "BindPose")
+    add(pose, "Version", fbx_io.I(100))
+    nb = add(pose, "NbPoseNodes", fbx_io.I(0))
+    pose_nodes = 0
+    for pi, part in enumerate(sc.parts):
+        o = offs[pi]
+        nv = len(part.local)
+        node_m = part.node_matrix if part.node_matrix is not None else part.matrix
+        skin_id = _new_id(used)
+        sk = add(objs, "Deformer", fbx_io.L(skin_id), fbx_io.make_name(doc, part.name, "Deformer"), "Skin")
+        add(sk, "Version", fbx_io.I(101))
+        add(sk, "Link_DeformAcuracy", 50.0)
+        add(conns, "C", "OO", fbx_io.L(skin_id), fbx_io.L(part.geom.props[0].get()))
+        pidx = rig.idx[o:o + nv]
+        pw = rig.w[o:o + nv]
+        for i, name in enumerate(rig.names):
+            if rig.leaf[i]:
+                continue
+            sel = (pidx == i)
+            vi = np.nonzero(sel.any(1))[0]
+            if not len(vi):
+                continue
+            ww = (pw * sel).sum(1)[vi]
+            cid = _new_id(used)
+            cl = add(objs, "Deformer", fbx_io.L(cid), fbx_io.make_name(doc, name, "SubDeformer"), "Cluster")
+            add(cl, "Version", fbx_io.I(100))
+            add(cl, "UserData", "", "")
+            add(cl, "Indexes", FBXArray("i", value=vi))
+            add(cl, "Weights", FBXArray("d", value=ww))
+            add(cl, "Transform", FBXArray("d", value=xform.to_fbx_array(np.linalg.inv(gl[i]) @ node_m)))
+            add(cl, "TransformLink", FBXArray("d", value=xform.to_fbx_array(gl[i])))
+            add(conns, "C", "OO", fbx_io.L(cid), fbx_io.L(skin_id))
+            add(conns, "C", "OO", fbx_io.L(ids[i]), fbx_io.L(cid))
+            n_clusters += 1
+        pn = add(pose, "PoseNode")
+        add(pn, "Node", fbx_io.L(part.model.props[0].get()))
+        add(pn, "Matrix", FBXArray("d", value=xform.to_fbx_array(node_m)))
+        pose_nodes += 1
+    for i in range(len(rig.names)):
+        pn = add(pose, "PoseNode")
+        add(pn, "Node", fbx_io.L(ids[i]))
+        add(pn, "Matrix", FBXArray("d", value=xform.to_fbx_array(gl[i])))
+        pose_nodes += 1
+    nb.props[0].value = pose_nodes
+    _definitions_add(doc, {"Model": len(rig.names), "NodeAttribute": len(rig.names),
+                           "Deformer": n_clusters + len(sc.parts), "Pose": 1})
+    return sc
+
+
+def as_scene_rig(sc, rig: Rig):
+    """Let the session treat the auto-rig like a loaded rig (for A-pose measuring)."""
+    from .scene import Bone
+    sc.bones = []
+    keep = [i for i in range(len(rig.names))]
+    for i in keep:
+        g = np.eye(4)
+        g[:3, 3] = rig.joints[i]
+        sc.bones.append(Bone(rig.names[i], rig.parents[i], g))
+    sc.skin_idx = rig.idx.copy()
+    sc.skin_w = rig.w.copy()

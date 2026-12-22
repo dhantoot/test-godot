@@ -1,0 +1,72 @@
+name: Build Body Shape Editor exe
+
+on:
+  push:
+    branches: [body-editor]
+    paths: ["body-editor/**", ".github/workflows/build-body-editor.yml"]
+  workflow_dispatch:
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    # Needs write access only to hand the exe over on a temporary branch.
+    permissions:
+      contents: write
+    defaults:
+      run:
+        working-directory: body-editor
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt pytest pyinstaller
+
+      - name: Tests
+        env:
+          QT_QPA_PLATFORM: offscreen
+        run: python -m pytest -q tests
+
+      - name: Build exe
+        run: |
+          $stamp = [System.TimeZoneInfo]::ConvertTimeBySystemTimeZoneId([DateTime]::UtcNow, "Singapore Standard Time").ToString("yyyy-MM-dd_HHmm")
+          $name = "BodyShapeEditor_$stamp"
+          "EXE_NAME=$name.exe" | Out-File -FilePath $env:GITHUB_ENV -Append
+          pyinstaller --noconfirm --onefile --windowed --name $name `
+            --collect-submodules OpenGL --collect-submodules pyqtgraph.opengl `
+            --exclude-module tkinter --exclude-module matplotlib --exclude-module scipy `
+            main.py
+          Get-ChildItem dist
+
+      - name: Check the exe
+        run: |
+          $exe = "dist\$env:EXE_NAME"
+          $p = Start-Process -FilePath $exe -ArgumentList "--selftest", "selftest.json" -Wait -PassThru
+          Get-Content selftest.json
+          if ($p.ExitCode -ne 0) { throw "selftest failed ($($p.ExitCode))" }
+          # open the window on a test model and save screenshots
+          python -c "from bodyedit.testmodel import write_humanoid_obj; write_humanoid_obj('dummy.obj')"
+          $g = Start-Process -FilePath $exe -ArgumentList "dummy.obj", "--screenshot", "shot.png" -PassThru
+          if (-not $g.WaitForExit(120000)) { $g.Kill(); throw "window test timed out" }
+          Get-ChildItem shot_*.png
+
+      # The exe is not kept on GitHub: it goes on a short-lived branch that
+      # Claude copies into the project's build folder.
+      - name: Hand off exe
+        run: |
+          $drop = Join-Path $env:RUNNER_TEMP "drop"
+          New-Item -ItemType Directory $drop | Out-Null
+          Copy-Item "dist\$env:EXE_NAME" $drop
+          Copy-Item selftest.json $drop
+          Copy-Item shot_*.png $drop
+          Set-Location $drop
+          git init -q -b body-editor-exe-drop
+          git add -A
+          git -c user.name="github-actions[bot]" -c user.email="41898282+github-actions[bot]@users.noreply.github.com" commit -q -m "$env:EXE_NAME"
+          git push -q -f "https://x-access-token:${{ secrets.GITHUB_TOKEN }}@github.com/${{ github.repository }}.git" body-editor-exe-drop

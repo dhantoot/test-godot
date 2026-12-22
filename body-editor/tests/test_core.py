@@ -1,0 +1,124 @@
+import os
+import sys
+
+import numpy as np
+
+sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
+
+from bodyedit import core, fbx_io, scene  # noqa: E402
+from bodyedit.testmodel import write_humanoid_obj  # noqa: E402
+
+
+def _dummy(tmp_path, **kw):
+    return write_humanoid_obj(str(tmp_path / "dummy.obj"), **kw)
+
+
+def test_measure_bands(tmp_path):
+    s = core.Session(_dummy(tmp_path))
+    w = s.base.widths
+    assert len(w) == 22
+    # torso widths follow the profile the dummy was built from (px at 2045)
+    assert abs(w[10] - 370) < 25
+    assert abs(w[12] - 410) < 25
+    assert w[13] > 150 and w[22] > 150
+    assert s.base.crotch_pct is not None
+
+
+def test_fit_hits_targets(tmp_path):
+    s = core.Session(_dummy(tmp_path))
+    b = s.base.widths
+    tg = {10: b[10] * 1.12, 7: b[7] * 0.9, 14: b[14] * 1.08, 22: b[22] + 20}
+    m = s.solve(tg)
+    for n, t in tg.items():
+        assert abs(m.widths[n] - t) <= 1.5, (n, t, m.widths[n])
+    # bands we did not touch stay put
+    assert abs(m.widths[2] - b[2]) <= 1.5
+
+
+def test_obj_roundtrip_keeps_lines(tmp_path):
+    src = _dummy(tmp_path)
+    s = core.Session(src)
+    b = s.base.widths
+    s.solve({10: b[10] * 1.1})
+    out = str(tmp_path / "out.obj")
+    s.export(out)
+    a = open(src).read().splitlines()
+    c = open(out).read().splitlines()
+    assert len(a) == len(c)
+    assert [x for x in a if not x.startswith("v ")] == [x for x in c if not x.startswith("v ")]
+    s2 = core.Session(out)
+    assert abs(s2.base.widths[10] - b[10] * 1.1) <= 1.5
+
+
+def test_autorig_fbx(tmp_path):
+    s = core.Session(_dummy(tmp_path))
+    b = s.base.widths
+    s.solve({12: b[12] * 1.05})
+    s.autorig()
+    out = str(tmp_path / "rig.fbx")
+    s.export(out)
+    s2 = core.Session(out)
+    assert s2.scene.has_skin
+    names = {bn.name for bn in s2.scene.bones}
+    assert "mixamorig:Hips" in names and "mixamorig:LeftUpLeg" in names
+    assert abs(s2.base.widths[12] - b[12] * 1.05) <= 1.5
+    # the skin weights sum to one
+    assert np.allclose(s2.scene.skin_w.sum(1), 1, atol=1e-4)
+
+
+def test_rigged_reshape_moves_joints(tmp_path):
+    s = core.Session(_dummy(tmp_path))
+    s.autorig()
+    rig_fbx = str(tmp_path / "rig.fbx")
+    s.export(rig_fbx)
+    r = core.Session(rig_fbx)
+    b = r.base.widths
+    hip = [i for i, bn in enumerate(r.scene.bones) if bn.name.endswith("LeftUpLeg")][0]
+    before = r.scene.bones[hip].head.copy()
+    r.solve({11: b[11] * 1.15, 12: b[12] * 1.15})
+    out = str(tmp_path / "wide.fbx")
+    r.export(out)
+    r2 = core.Session(out)
+    after = r2.scene.bones[hip].head
+    lat = r.frame.lat
+    assert abs(after[lat]) > abs(before[lat]) + 1e-3
+    # bind matrices match the moved joints
+    assert np.allclose(r2.scene.bones[hip].bind[:3, 3], after)
+
+
+def test_fbx_binary_untouched_roundtrip(tmp_path):
+    s = core.Session(_dummy(tmp_path))
+    s.autorig()
+    out = str(tmp_path / "rig.fbx")
+    s.export(out)
+    data = open(out, "rb").read()
+    doc = fbx_io.load(out)
+    assert fbx_io.dumps(doc) == data
+
+
+def test_mixamo_zip(tmp_path):
+    import zipfile
+    s = core.Session(_dummy(tmp_path))
+    z = str(tmp_path / "m.zip")
+    s.export_mixamo_zip(z)
+    assert zipfile.ZipFile(z).namelist() == ["m.obj"]
+
+
+def test_ascii_fbx(tmp_path):
+    s = core.Session(_dummy(tmp_path))
+    s.autorig()
+    out = str(tmp_path / "rig.fbx")
+    s.export(out)
+    doc = fbx_io.load(out)
+    doc.binary = False
+    asc = str(tmp_path / "ascii.fbx")
+    fbx_io.save(doc, asc)
+    sc = scene.load(asc)
+    assert sc.has_skin and len(sc.parts) == 1
+    s2 = core.Session(asc)
+    b = s2.base.widths
+    s2.solve({10: b[10] * 1.1})
+    out2 = str(tmp_path / "ascii_out.fbx")
+    s2.export(out2)
+    s3 = core.Session(out2)
+    assert abs(s3.base.widths[10] - b[10] * 1.1) <= 1.5
