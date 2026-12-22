@@ -84,7 +84,7 @@ class Session:
                                       if self.base.arm_w is not None else None, geometric_arms=False)
         return self.current_meas
 
-    def solve(self, targets, iterations=4):
+    def solve(self, targets, iterations=8):
         """targets: {band: px}. Finds scale factors that hit the targets,
         re-measuring after each pass. Returns the final measurement."""
         base = self.base.widths

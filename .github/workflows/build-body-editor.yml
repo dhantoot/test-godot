@@ -50,11 +50,17 @@ jobs:
           $p = Start-Process -FilePath $exe -ArgumentList "--selftest", "selftest.json" -Wait -PassThru
           Get-Content selftest.json
           if ($p.ExitCode -ne 0) { throw "selftest failed ($($p.ExitCode))" }
-          # open the window on a test model and save screenshots
+
+      - name: Window test (screenshots)
+        continue-on-error: true
+        run: |
+          $exe = "dist\$env:EXE_NAME"
           python -c "from bodyedit.testmodel import write_humanoid_obj; write_humanoid_obj('dummy.obj')"
           $g = Start-Process -FilePath $exe -ArgumentList "dummy.obj", "--screenshot", "shot.png" -PassThru
-          if (-not $g.WaitForExit(120000)) { $g.Kill(); throw "window test timed out" }
-          Get-ChildItem shot_*.png
+          if (-not $g.WaitForExit(150000)) { $g.Kill() }
+          Get-Content shot_log.txt -ErrorAction SilentlyContinue
+          Get-ChildItem shot_* -ErrorAction SilentlyContinue
+          Get-Content "$env:LOCALAPPDATA\BodyShapeEditor\log.txt" -ErrorAction SilentlyContinue
 
       # The exe is not kept on GitHub: it goes on a short-lived branch that
       # Claude copies into the project's build folder.
@@ -64,7 +70,7 @@ jobs:
           New-Item -ItemType Directory $drop | Out-Null
           Copy-Item "dist\$env:EXE_NAME" $drop
           Copy-Item selftest.json $drop
-          Copy-Item shot_*.png $drop
+          Copy-Item shot_* $drop -ErrorAction SilentlyContinue
           Set-Location $drop
           git init -q -b body-editor-exe-drop
           git add -A

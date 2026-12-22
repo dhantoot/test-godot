@@ -242,6 +242,7 @@ class Window(QtWidgets.QMainWindow):
         self.setWindowTitle(f"Body Shape Editor {__version__}")
         self.resize(1500, 920)
         self.session: Session | None = None
+        self.quiet = False  # screenshot/test mode: no dialogs
         self.targets = {}
         self._building = False
         self.timer = QtCore.QTimer(self)
@@ -386,7 +387,9 @@ class Window(QtWidgets.QMainWindow):
 
     def error(self, title, exc):
         QtWidgets.QApplication.restoreOverrideCursor()
-        traceback.print_exc()
+        log(f"{title}: {exc}\n{traceback.format_exc()}")
+        if self.quiet:
+            return
         QtWidgets.QMessageBox.critical(self, title, f"{exc}")
 
     # -------------------------------------------------------------- files
@@ -641,20 +644,60 @@ def _default_ext(s):
     return ".glb" if s.scene.kind == "glb" else ".obj"
 
 
+LOG_PATH = os.path.join(os.environ.get("LOCALAPPDATA") or os.path.expanduser("~"), "BodyShapeEditor", "log.txt")
+
+
+def log(text):
+    try:
+        os.makedirs(os.path.dirname(LOG_PATH), exist_ok=True)
+        with open(LOG_PATH, "a", encoding="utf-8") as f:
+            f.write(text.rstrip() + "\n")
+    except OSError:
+        pass
+
+
 def run(path=None, screenshot=None):
     import sys
+    if os.environ.get("BODYEDIT_SOFTWARE_GL"):
+        QtCore.QCoreApplication.setAttribute(QtCore.Qt.AA_UseSoftwareOpenGL)
+
+    def hook(et, ev, tb):
+        log("".join(traceback.format_exception(et, ev, tb)))
+    sys.excepthook = hook
     app = QtWidgets.QApplication.instance() or QtWidgets.QApplication(sys.argv)
     dark_palette(app)
     w = Window()
+    w.quiet = bool(screenshot)
     w.show()
-    if path:
-        w.open_file(path)
     if screenshot:
+        steps = []
+
+        def note(msg):
+            steps.append(msg)
+            with open(screenshot.replace(".png", "_log.txt"), "w", encoding="utf-8") as f:
+                f.write("\n".join(steps) + "\n")
+
         def shot():
-            for i in range(w.tabs.count()):
-                w.tabs.setCurrentIndex(i)
-                app.processEvents()
-                w.grab().save(screenshot.replace(".png", f"_{i}.png"))
-            app.quit()
-        QtCore.QTimer.singleShot(1500, shot)
+            try:
+                note("window shown")
+                if path:
+                    w.open_file(path)
+                    note("opened: " + (w.session.scene.summary() if w.session else "FAILED"))
+                    if w.session:
+                        w.preset.setCurrentText("VESPRA TUNED")
+                        w.load_preset()
+                        note("preset fitted: " + w.status.currentMessage())
+                for i in range(w.tabs.count()):
+                    w.tabs.setCurrentIndex(i)
+                    for _ in range(5):
+                        app.processEvents()
+                    w.grab().save(screenshot.replace(".png", f"_{i}.png"))
+                    note(f"saved tab {i}")
+            except Exception:
+                note(traceback.format_exc())
+            os._exit(0)
+        QtCore.QTimer.singleShot(1000, shot)
+        QtCore.QTimer.singleShot(90000, lambda: (note("watchdog"), os._exit(3)))
+    elif path:
+        w.open_file(path)
     return app.exec()

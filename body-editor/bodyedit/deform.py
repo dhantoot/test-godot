@@ -88,32 +88,20 @@ class Deformer:
         zc = np.interp(mids, mids[ok], zc[ok]) if ok.any() else np.zeros_like(mids)
         zc = np.convolve(np.pad(zc, 3, mode="edge"), np.ones(7) / 7, mode="valid")
         self.zc_t, self.zc = mids, zc
-        # arm attach points
+        # arm attach points: the outer edges of the shoulder row (row 4), so
+        # arms move exactly as much as the shoulder width changes
         self.attach = {}
-        if arm_roots:
-            for side, (xa, ua) in arm_roots.items():
+        seg4 = meas.segments.get(4) or []
+        t4 = meas.y_pct.get(4, 18.5) / 100.0
+        for side in (-1, 1):
+            if seg4:
+                c0, c1 = seg4[0]
+                self.attach[side] = (float(meas.col_to_x(c0 if side < 0 else c1)), t4)
+            elif arm_roots and side in arm_roots:
+                xa, ua = arm_roots[side]
                 self.attach[side] = (xa, (meas.top - ua) * meas.k / REF_HEIGHT)
-        else:
-            ap = meas.armpit_row
-            seg = meas.segments.get(5) or []
-            for side, idx in ((-1, 0), (1, 1)):
-                if ap and ap[idx] is not None:
-                    xs = None
-                    row = meas.full[ap[idx]]
-                    c = int(round(meas.cx))
-                    from .measure import runs
-                    rr = runs(row)
-                    inside = rr[(rr[:, 0] <= c) & (rr[:, 1] >= c)]
-                    if len(inside):
-                        xs = meas.col_to_x(inside[0][0] if side < 0 else inside[0][1])
-                    if xs is not None:
-                        self.attach[side] = (float(xs), ap[idx] / REF_HEIGHT)
-                        continue
-                if seg:
-                    c0, c1 = seg[0]
-                    self.attach[side] = (float(meas.col_to_x(c0 if side < 0 else c1)), 0.245)
-                else:
-                    self.attach[side] = (self.cx, 0.245)
+            else:
+                self.attach[side] = (self.cx, t4)
 
     # ------------------------------------------------------------------
     def knots(self, factors):
