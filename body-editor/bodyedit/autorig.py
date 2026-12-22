@@ -220,7 +220,7 @@ def build(session, progress=None) -> Rig:
     is_arm = [J[n][3] for n in names]
     pr(0.3, "Weighting the skin to the bones")
     idx, w = _weights(session, names, parents, joints, leaf, is_arm, cx, tc, t, x, pr.sub(0.3, 1.0),
-                      hand_labels)
+                      hand_labels, left_sign)
     basis_w = np.stack([fr.join(*[np.array([c]) for c in basis_f[:, k]])[0] for k in range(3)], 1)
     rig = Rig([P + n for n in names], parents, joints, leaf, is_arm, idx, w, basis_w, notes)
     rig.finger_info = finger_info
@@ -242,9 +242,23 @@ def _seg_dist(p, a, b):
     return np.linalg.norm(p - (a + s[:, None] * ab), axis=1)
 
 
-def _weights(session, names, parents, joints, leaf, is_arm, cx, tc, t, x, pr, hand_labels=None):
+def _weights(session, names, parents, joints, leaf, is_arm, cx, tc, t, x, pr, hand_labels=None, left_sign=1.0):
     verts = session.rest
     n = len(verts)
+    H0 = session.base.height
+    # which side of the body each vertex is on (+1 = the character's left): below the
+    # crotch the leg it belongs to along the surface, so touching thighs don't swap legs
+    vside = np.where((x - cx) * left_sign > 0, 1.0, -1.0)
+    centre_line = np.abs(x - cx) < 1e-4 * H0
+    try:
+        ls = session._leg_sides()
+    except Exception:
+        ls = None
+    if ls is not None and len(ls) == n:
+        lab = np.where(np.isnan(ls), np.nan, np.where(ls > 0.5, 1.0, -1.0) * np.sign(left_sign))
+        below = ~np.isnan(lab)
+        vside = np.where(below, lab, vside)
+        centre_line &= ~below
     arm = session.arm_soft
     kids = {i: [] for i in range(len(names))}
     for i, p in enumerate(parents):
@@ -260,12 +274,14 @@ def _weights(session, names, parents, joints, leaf, is_arm, cx, tc, t, x, pr, ha
         if names[i] == "Hips":
             b = joints[names.index("Spine")]
         d = _seg_dist(verts, a, b) / H
-        w = 1.0 / (d * d + 1e-4) ** 2
+        # finger joints are about 1% of the height apart: a softer falloff would blur them together
+        eps = 4e-6 if _finger_id(names[i]) is not None else 1e-4
+        w = 1.0 / (d * d + eps) ** 2
         # no bone reaches far from itself (keeps e.g. a hand off the spine)
         w = np.where(d < (0.06 if _finger_id(names[i]) is not None else 0.22), w, 0.0)
         nm = names[i]
         side = 1 if nm.startswith("Left") else (-1 if nm.startswith("Right") else 0)
-        lat = (x - cx)
+        lat = (x - cx) * left_sign
         if is_arm[i]:
             allow = (arm > 0.02) & (lat * side > 0)
             fid = _finger_id(nm)
@@ -275,13 +291,18 @@ def _weights(session, names, parents, joints, leaf, is_arm, cx, tc, t, x, pr, ha
                     # a finger's bones only take that finger's vertices, plus unclaimed palm ones for the base
                     own = hand_labels == base + fid
                     palm = hand_labels < 0
-                    allow &= own | (palm if nm.endswith("1") else False)
+                    if own.any():
+                        allow &= own | (palm if nm.endswith("1") else False)
+                    else:
+                        # fingers not separate in the mesh: every joint of the finger takes the
+                        # nearby hand vertices by distance, so the whole finger can curl
+                        allow &= palm
                 elif nm.endswith("Hand"):
                     pass
                 else:
                     allow &= ~((hand_labels >= base) & (hand_labels < base + 5))
         elif nm.endswith(("UpLeg", "Leg", "Foot", "ToeBase")):
-            allow = (arm < 0.98) & (lat * side >= -0.01 * H) & (t > tc - 0.08)
+            allow = (arm < 0.98) & ((vside == side) | centre_line) & (t > tc - 0.08)
         elif nm.endswith("Shoulder"):
             allow = (lat * side > -0.01 * H) & (t < tc - 0.1) & (d < 0.12)
         else:
@@ -301,6 +322,11 @@ def _weights(session, names, parents, joints, leaf, is_arm, cx, tc, t, x, pr, ha
         W[np.nonzero(empty)[0], np.array(skinned)[nearest]] = 1.0
     pr(0.7, "Smoothing the skin weights")
     W = _smooth_weights(W, session.tris, iters=6, weld=session.weld)
+    legs = _leg_columns(names)
+    W = _keep_leg_sides(W, legs, vside, centre_line)
+    pr(0.85, "Matching the left and right weights")
+    W = _mirror_average(W, names, verts, session.frame, cx, left_sign, H0)
+    W = _keep_leg_sides(W, legs, vside, centre_line)
     W = _top_k(W, 4)
     W /= np.maximum(W.sum(1, keepdims=True), 1e-12)
     order = np.argsort(-W, axis=1)[:, :4]
@@ -309,6 +335,52 @@ def _weights(session, names, parents, joints, leaf, is_arm, cx, tc, t, x, pr, ha
     wv = np.where(idx >= 0, wv, 0)
     wv /= np.maximum(wv.sum(1, keepdims=True), 1e-12)
     return idx, wv
+
+
+def _leg_columns(names):
+    cols = {1: [], -1: []}
+    for i, nm in enumerate(names):
+        if nm.endswith(("UpLeg", "Leg", "Foot", "ToeBase")):
+            cols[1 if nm.startswith("Left") else -1].append(i)
+    return cols
+
+
+def _keep_leg_sides(W, legs, vside, centre_line):
+    """A leg's bones never move the other leg's skin (smoothing spreads weights across the crotch)."""
+    W = W.copy()
+    for s_, cols in legs.items():
+        if cols:
+            other = (vside != s_) & ~centre_line
+            W[np.ix_(other, cols)] = 0.0
+    tot = W.sum(1, keepdims=True)
+    return np.where(tot > 0, W / np.maximum(tot, 1e-12), W)
+
+
+def _mirror_average(W, names, verts, frame, cx, left_sign, H, tol=0.002):
+    """Average each vertex's weights with its mirror image's (left and right bones swapped),
+    where the mesh is symmetric, so both sides of the body bend the same way."""
+    try:
+        from scipy.spatial import cKDTree
+    except Exception:          # pragma: no cover
+        return W
+    x, u, z = frame.split(verts)
+    P = np.stack([x - cx, u, z], 1)
+    Q = P * np.array([-1.0, 1.0, 1.0])
+    d, j = cKDTree(P).query(Q, distance_upper_bound=tol * H)
+    ok = np.isfinite(d) & (j < len(P))
+    if ok.mean() < 0.3:        # hardly symmetric: leave it
+        return W
+    bare = [nm.replace("mixamorig:", "") for nm in names]
+    where = {nm: i for i, nm in enumerate(bare)}
+    perm = np.arange(len(names))
+    for i, nm in enumerate(bare):
+        for a, b in (("Left", "Right"), ("Right", "Left")):
+            if nm.startswith(a) and b + nm[len(a):] in where:
+                perm[i] = where[b + nm[len(a):]]
+    W = W.copy()
+    idx = np.nonzero(ok)[0]
+    W[idx] = 0.5 * (W[idx] + W[j[idx]][:, perm])
+    return W
 
 
 def _top_k(W, k):

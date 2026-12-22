@@ -134,6 +134,9 @@ class ImageView(QtWidgets.QLabel):
 _SHADER = None
 
 
+RIG_DENSE_ABOVE = 300_000   # triangles: suggest Compress before Auto-rig
+
+
 def spread(ys, gap, height):
     """Move sorted label heights apart so none overlap, each as close to its own height as
     possible: overlapping labels merge into a group centred on their average, then the
@@ -1340,6 +1343,27 @@ class Window(QtWidgets.QMainWindow):
         s = self.session
         if not s or s.scene.has_skin:
             return
+        if len(s.tris) > RIG_DENSE_ABOVE and not self.quiet:
+            # very dense meshes rig worse (arm finding) and slowly: offer Compress first
+            box = QtWidgets.QMessageBox(self)
+            box.setIcon(QtWidgets.QMessageBox.Question)
+            box.setWindowTitle("Auto-rig a dense model?")
+            box.setText(f"This model has {len(s.tris):,} triangles.")
+            box.setInformativeText(
+                f"Rigging works best on a compressed copy (about {settings.get('compress_triangles'):,} "
+                "triangles): the arms and hands are found more reliably and the rig is ready much faster. "
+                "Compress first, then press Auto-rig on the copy it opens.")
+            comp = box.addButton("Compress first", QtWidgets.QMessageBox.AcceptRole)
+            anyway = box.addButton("Rig anyway", QtWidgets.QMessageBox.DestructiveRole)
+            box.addButton(QtWidgets.QMessageBox.Cancel)
+            box.setDefaultButton(comp)
+            box.exec()
+            if box.clickedButton() is comp:
+                self.compress()
+                return
+            if box.clickedButton() is not anyway:
+                return
+            logs.log.info("Auto-rig on a dense model (%d triangles) at the user's choice", len(s.tris))
         keep = dict(self.targets)
 
         def done(rig):

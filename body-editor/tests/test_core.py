@@ -72,6 +72,23 @@ def test_autorig_fbx(tmp_path):
     for name, node in limbs.items():
         if not any(k in name for k in ("Arm", "Hand")):
             assert np.abs(np.asarray(node.p70_value("Lcl Rotation", [0, 0, 0]), float)).max() < 1e-3, name
+    # finger joints past the knuckle move skin too, so fingers can curl (the test
+    # model's hands are only a few vertices, so one joint past the knuckle is enough)
+    sk = s2.scene
+    bone_names = [bn.name for bn in sk.bones]
+
+    def moves(nm):
+        return nm in bone_names and (sk.skin_w[sk.skin_idx == bone_names.index(nm)] > 0.1).any()
+    for side in ("Left", "Right"):
+        for f in ("Index", "Middle", "Ring"):
+            assert moves(f"mixamorig:{side}Hand{f}1"), (side, f)
+            assert moves(f"mixamorig:{side}Hand{f}2") or moves(f"mixamorig:{side}Hand{f}3"), (side, f)
+    # no leg bone moves skin on the other side of the body
+    x = s2.rest[:, 0] - float(s2.base.col_to_x(s2.base.cx))
+    for side, sign in (("Left", 1), ("Right", -1)):
+        cols = [bone_names.index(f"mixamorig:{side}{b}") for b in ("UpLeg", "Leg", "Foot")]
+        on = np.isin(sk.skin_idx, cols) & (sk.skin_w > 0.05)
+        assert not (on.any(1) & (x * sign < -0.01 * s2.base.height)).any()
 
 
 def test_rigged_reshape_moves_joints(tmp_path):

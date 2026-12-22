@@ -119,7 +119,31 @@ def simplify(verts, tris, target, progress=None):
     reduction = 1.0 - target / len(f)
     v2, f2 = fast_simplification.simplify(pts, f, target_reduction=reduction, agg=7)
     pr(1.0)
-    return np.asarray(v2, float), np.asarray(f2, np.int64)
+    return clean(np.asarray(v2, float), np.asarray(f2, np.int64))
+
+
+def clean(v, f):
+    """Drop triangles that are degenerate (repeated corners) or so thin they have no area,
+    and vertices nothing uses any more."""
+    f = f[(f[:, 0] != f[:, 1]) & (f[:, 1] != f[:, 2]) & (f[:, 0] != f[:, 2])]
+    if len(f) == 0:
+        return v, f
+    e1, e2 = v[f[:, 1]] - v[f[:, 0]], v[f[:, 2]] - v[f[:, 0]]
+    area2 = np.linalg.norm(np.cross(e1, e2), axis=1)
+    longest = np.max(np.stack([np.linalg.norm(e1, axis=1), np.linalg.norm(e2, axis=1),
+                               np.linalg.norm(v[f[:, 2]] - v[f[:, 1]], axis=1)], 1), axis=1)
+    # height of the triangle under its longest edge, against the model's size
+    size = float(np.ptp(v, axis=0).max()) or 1.0
+    keep = area2 / np.maximum(longest, 1e-30) > 1e-6 * size
+    dropped = int((~keep).sum())
+    f = f[keep]
+    used = np.zeros(len(v), bool)
+    used[f.ravel()] = True
+    remap = -np.ones(len(v), np.int64)
+    remap[used] = np.arange(int(used.sum()))
+    if dropped:
+        log.info("Removed %d degenerate or zero-area triangles", dropped)
+    return v[used], remap[f]
 
 
 def unwrap(v, f, progress=None):
