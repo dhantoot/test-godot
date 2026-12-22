@@ -134,6 +134,30 @@ class ImageView(QtWidgets.QLabel):
 _SHADER = None
 
 
+def spread(ys, gap, height):
+    """Move sorted label heights apart so none overlap, each as close to its own height as
+    possible: overlapping labels merge into a group centred on their average, then the
+    groups are kept on screen."""
+    groups = []                 # [first index, count, top]
+    for i, y in enumerate(ys):
+        groups.append([i, 1, float(y)])
+        while len(groups) > 1 and groups[-2][2] + groups[-2][1] * gap > groups[-1][2]:
+            b2 = groups.pop()
+            a2 = groups[-1]
+            mean = (sum(ys[a2[0]:a2[0] + a2[1]]) + sum(ys[b2[0]:b2[0] + b2[1]])) / (a2[1] + b2[1])
+            a2[1] += b2[1]
+            a2[2] = mean - (a2[1] - 1) * gap / 2
+    out = []
+    for first, n, top in groups:
+        out += [top + k * gap for k in range(n)]
+    if out:
+        lo, hi = gap / 2, height - gap / 2
+        n = len(out)
+        if (n - 1) * gap <= hi - lo:
+            out = [min(max(o, lo + k * gap), hi - (n - 1 - k) * gap) for k, o in enumerate(out)]
+    return out
+
+
 def _studio_shader():
     """Two soft lights from the viewer's side, so the front reads clearly."""
     global _SHADER
@@ -209,14 +233,83 @@ class View3D(QtWidgets.QWidget):
                         QtCore.QTimer.singleShot(0, outer.show_failure)
 
             class Labels(QtWidgets.QWidget):
-                """Row labels drawn over the 3D view at the end of each green line."""
+                """Row labels drawn over the 3D view beside each green line.
+
+                Each label goes on whichever end of its line is outermost on screen and is
+                pushed clear of the body at that height, so it never covers the model from the
+                back or the side. Labels on the same side are spread so they don't overlap."""
 
                 def __init__(self, view):
                     super().__init__(view)
                     self.view = view
-                    self.items = []
+                    self.items = []          # (right end, left end, text, preferred side)
+                    self.body = None         # a sample of the model's points
                     self.setAttribute(QtCore.Qt.WA_TransparentForMouseEvents)
                     self.setAttribute(QtCore.Qt.WA_NoSystemBackground)
+
+                def layout(self, m, w, h, fm):
+                    """Screen boxes for the labels: list of (x0, y, text)."""
+                    def project(pts):
+                        pts = np.asarray(pts, float).reshape(-1, 3)
+                        c = np.c_[pts, np.ones(len(pts))] @ m.T
+                        ok = c[:, 3] > 1e-9
+                        sx = np.where(ok, (c[:, 0] / np.where(ok, c[:, 3], 1) * 0.5 + 0.5) * w, np.nan)
+                        sy = np.where(ok, (1 - (c[:, 1] / np.where(ok, c[:, 3], 1) * 0.5 + 0.5)) * h, np.nan)
+                        return sx, sy
+                    bx = by = None
+                    if self.body is not None and len(self.body):
+                        bx, by = project(self.body)
+                        good = np.isfinite(bx)
+                        bx, by = bx[good], by[good]
+                    cx = float(np.median(bx)) if bx is not None and len(bx) else w / 2
+                    band = max(4.0, fm.height() * 0.6)
+                    sides = {"right": [], "left": []}
+                    for rpos, lpos, text, prefer in self.items:
+                        (xr, xl), (yr, yl) = project([rpos, lpos])
+                        if not (np.isfinite(xr) and np.isfinite(xl)):
+                            continue
+                        ex, ey = (xr, yr) if prefer == "right" else (xl, yl)
+                        ox, oy = (xl, yl) if prefer == "right" else (xr, yr)
+                        # the preferred end, unless the view turned it to the inside
+                        if prefer == "right":
+                            side = "right" if ex >= ox else "left"
+                        else:
+                            side = "left" if ex <= ox else "right"
+                        if side == "right":
+                            x, y = (max(ex, ox), ey if ex >= ox else oy)
+                        else:
+                            x, y = (min(ex, ox), ey if ex <= ox else oy)
+                        if bx is not None and len(bx):
+                            near = np.abs(by - y) < band
+                            if near.any():
+                                x = max(x, float(bx[near].max())) if side == "right" else min(x, float(bx[near].min()))
+                            elif side == "right" and x < cx:
+                                x = cx
+                            elif side == "left" and x > cx:
+                                x = cx
+                        sides[side].append([y, x, text, max(xr, xl) if side == "right" else min(xr, xl), y])
+                    out = []
+                    gap = fm.height() + 2
+                    for side, rows in sides.items():
+                        if not rows:
+                            continue
+                        rows.sort(key=lambda r: r[0])
+                        for r, y in zip(rows, spread([r[0] for r in rows], gap, h)):
+                            r[0] = y
+                            if bx is not None and len(bx):      # clear of the body at the new height too
+                                near = np.abs(by - y) < band
+                                if near.any():
+                                    r[1] = (max(r[1], float(bx[near].max())) if side == "right"
+                                            else min(r[1], float(bx[near].min())))
+                        for r in rows:
+                            tw = fm.horizontalAdvance(r[2])
+                            x0 = r[1] - tw - 8 if side == "left" else r[1] + 6
+                            # a thin leader back to the line when the label had to move
+                            lead = None
+                            if abs(r[0] - r[4]) > 3 or abs(r[1] - r[3]) > 14:
+                                lead = (r[3], r[4], r[1] + (3 if side == "right" else -3), r[0])
+                            out.append((x0, r[0], r[2], tw, lead))
+                    return out
 
                 def paintEvent(self, ev):
                     if not self.items or self.view.failed:
@@ -232,16 +325,16 @@ class View3D(QtWidgets.QWidget):
                         p.setFont(QtGui.QFont("Segoe UI", 9))
                         p.setPen(QtGui.QColor(92, 235, 158))
                         fm = p.fontMetrics()
-                        for pos, text, *opt in self.items:
-                            c = m @ np.array([pos[0], pos[1], pos[2], 1.0])
-                            if c[3] <= 1e-9:
+                        lead_pen = QtGui.QPen(QtGui.QColor(92, 235, 158, 90), 1)
+                        text_pen = QtGui.QPen(QtGui.QColor(92, 235, 158))
+                        for x0, y, text, tw, lead in self.layout(m, w, h, fm):
+                            if y < -fm.height() or y > h + fm.height():
                                 continue
-                            x = (c[0] / c[3] * 0.5 + 0.5) * w
-                            y = (1 - (c[1] / c[3] * 0.5 + 0.5)) * h
-                            tw = fm.horizontalAdvance(text)
-                            left = bool(opt and opt[0] == "left")
-                            x0 = x - tw - 8 if left else x + 6
-                            # a dark backing so the label reads over the model
+                            if lead is not None:
+                                p.setPen(lead_pen)
+                                p.drawLine(QtCore.QPointF(lead[0], lead[1]), QtCore.QPointF(lead[2], lead[3]))
+                                p.setPen(text_pen)
+                            # a dark backing so the label reads over the background
                             p.fillRect(QtCore.QRectF(x0 - 3, y - fm.ascent() / 2 - 3, tw + 6, fm.height() + 2),
                                        QtGui.QColor(16, 20, 28, 170))
                             p.drawText(QtCore.QPointF(x0, y + fm.ascent() / 2 - 1), text)
@@ -357,11 +450,11 @@ class View3D(QtWidgets.QWidget):
                     # the row's number, name and width at the end of its line; the feet line
                     # shares its height with row 21, so its label goes on the left end
                     label = f"{n} {SHORT.get(n, '')} {meas.widths.get(n, 0):.0f}" + (" ea" if 13 <= n <= 21 else "")
-                    if n == 22:
-                        labels.append(((float(left_end), front, float(uu)), label, "left"))
-                    else:
-                        labels.append(((float(right), front, float(uu)), label))
+                    ends = ((float(right), front, float(uu)), (float(left_end), front, float(uu)))
+                    labels.append((*ends, label, "left" if n == 22 else "right"))
         if hasattr(self.view, "labels"):
+            step = max(1, len(pts) // 4000)
+            self.view.labels.body = pts[::step].astype(float)
             self.view.labels.items = labels
             self.view.labels.update()
         if self.bones is not None:

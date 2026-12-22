@@ -294,3 +294,12 @@ def test_settings_default_and_kept(tmp_path, monkeypatch):
     settings._cache = None
     assert settings.get("compress_triangles") == 26500         # broken file -> defaults
     settings._cache = None
+
+
+def test_label_spread_keeps_order_and_gap():
+    from bodyedit.gui import spread
+    ys = [10, 12, 14, 100, 101, 400]
+    out = spread(ys, 10, 500)
+    assert all(b - a >= 10 - 1e-9 for a, b in zip(out, out[1:]))
+    assert abs(out[-1] - 400) < 1e-9              # a lone label stays put
+    assert all(5 - 1e-9 <= o <= 495 + 1e-9 for o in out)
