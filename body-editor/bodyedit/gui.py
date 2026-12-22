@@ -1102,8 +1102,8 @@ class Window(QtWidgets.QMainWindow):
             self.pending_preview = True
             return
         f, st = self.factors()
-        s.preview(f, st)
-        self.v3d.show_model(s, s.current, None, show_bands=False)
+        v = s.preview_fast(f, st) if hasattr(s, "preview_fast") else s.preview(f, st)
+        self.v3d.show_model(s, v, None, show_bands=False)
         self._record_next = record
         self.timer.start()
 
@@ -1155,7 +1155,7 @@ class Window(QtWidgets.QMainWindow):
 
         def undo():
             s.preview(keep_f, keep_st)
-            self.v3d.show_model(s, s.current, None, show_bands=False)
+            self.v3d.show_model(s, s.view_verts(), None, show_bands=False)
             self.pending_measure = True
 
         self.run_job("Fitting to the targets", lambda pr: s.solve(targets, progress=pr), done,
@@ -1175,7 +1175,7 @@ class Window(QtWidgets.QMainWindow):
         s = self.session
         changed = meas is not s.base
         self.sil.set_image(silhouette_image(meas, s.base if changed else None))
-        self.v3d.show_model(s, s.current, meas)
+        self.v3d.show_model(s, s.view_verts(), meas)
 
 
 def _default_ext(s):

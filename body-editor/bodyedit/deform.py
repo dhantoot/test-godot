@@ -117,10 +117,6 @@ class Deformer:
                 continue
             y = self.m.y_pct.get(n, pct if pct is not None else 35.0) / 100.0
             if kind == "torso":
-                if n == 4:
-                    # the shoulder row's edges are the deltoids: its change moves the arms
-                    # (see `attach`), and the chest underneath is left to rows 3 and 5
-                    continue
                 tk.append(y)
                 sk.append(factors[n])
             elif kind == "leg":

@@ -116,7 +116,7 @@ class Session:
             if px:
                 self.base.arm_w = px.expand(self.base.arm_w)
                 soft = px.expand(soft)
-            self.arm_soft = soft
+            self.arm_soft = self._soft_shoulders(soft)
         b = self.base
         log.info("Measured in %.2f s: height %.4g units, %.4g px/unit, crotch %s%%, armpit rows %s, arms from %s",
                  time.perf_counter() - t0, b.height, b.k,
@@ -142,6 +142,28 @@ class Session:
         self.current_heads = self.heads
         self.current_meas = self.base
         pr(1.0)
+
+    def _soft_shoulders(self, soft):
+        """Above the armpit the arm runs into the shoulder. A sharp edge there
+        (arm moves, shoulder scales) leaves a flap, so the arm's share fades in
+        over the top of the shoulder instead."""
+        b = self.base
+        if soft is None or not b.armpit_row or all(a is None for a in b.armpit_row):
+            return soft
+        x, u, _ = self.frame.split(self.rest)
+        t = (b.top - u) * b.k / REF_HEIGHT
+        cx = float(b.col_to_x(b.cx))
+        out = np.asarray(soft, float).copy()
+        from .deform import smoothstep
+        for s_, sel in ((0, x < cx), (1, x >= cx)):
+            ap = b.armpit_row[s_]
+            if ap is None:
+                continue
+            ta = ap / REF_HEIGHT
+            ramp = smoothstep(ta - 0.085, ta - 0.02, t)
+            m = sel & (t < ta)
+            out[m] *= ramp[m]
+        return out
 
     def _leg_sides(self):
         """Left or right leg for each vertex below the crotch, along the surface."""
@@ -187,13 +209,62 @@ class Session:
             heads, _ = self.deformer.apply(factors, stance_px, pts=self.heads, pts_arm=arm)
         return new, jac, heads
 
+    # The reshaped full mesh. For a dense mesh, edits only reshape the lighter
+    # copy (preview_fast); the full mesh is worked out the first time it is
+    # needed (export, auto-rig, a fit's last step).
+    @property
+    def current(self):
+        pend = getattr(self, "_full_pending", None)
+        if pend is not None:
+            t0 = time.perf_counter()
+            self.preview(*pend)
+            log.debug("Full mesh reshaped in %.2f s", time.perf_counter() - t0)
+        return self._current
+
+    @current.setter
+    def current(self, v):
+        self._current = v
+        self._full_pending = None
+        self._view = None
+
     def preview(self, factors, stance_px=0.0):
-        """Fast: one pass with these scale factors."""
+        """One pass with these scale factors, on every vertex."""
         self.factors, self.stance_px = dict(factors), stance_px
-        self.current, self.current_jac, self.current_heads = self.deform(factors, stance_px)
-        return self.current
+        new, self.current_jac, self.current_heads = self.deform(factors, stance_px)
+        self.current = new
+        return new
+
+    def preview_fast(self, factors, stance_px=0.0):
+        """Like preview, but for a dense mesh only the lighter copy is
+        reshaped, so a slider reacts at once. Returns the vertices to draw."""
+        if self.proxy is None or self.posed:
+            return self.preview(factors, stance_px)
+        self.factors, self.stance_px = dict(factors), stance_px
+        self.deformer.depth_strength = self.depth_strength
+        self.deformer.keep_chest = getattr(self, "keep_chest", True)
+        if getattr(self, "_proxy_rest", None) is None:
+            self._proxy_rest = self.proxy.reduce(self.rest)
+            self._proxy_arm = self.proxy.reduce_scalar(self.arm_soft)
+        pv, _ = self.deformer.apply(factors, stance_px, pts=self._proxy_rest, pts_arm=self._proxy_arm)
+        if len(self.heads):
+            arm = np.array([1.0 if b.is_arm else 0.0 for b in self.scene.bones])
+            self.current_heads, _ = self.deformer.apply(factors, stance_px, pts=self.heads, pts_arm=arm)
+        self._full_pending = (dict(factors), stance_px)
+        self._view = pv
+        return pv
+
+    def view_verts(self):
+        """Vertices to draw now: the lighter copy while the full mesh is pending."""
+        v = getattr(self, "_view", None)
+        return v if v is not None else self._current
 
     def remeasure(self, verts=None, heads=None, progress=None):
+        if verts is None and getattr(self, "_view", None) is not None and self.proxy is not None \
+                and not self.posed:
+            # measure the reshaped lighter copy directly
+            self.current_meas = M.measure(self._view, self.proxy.tris, self.frame, arm_w=self.measure_arm,
+                                          geometric_arms=False, progress=progress)
+            return self.current_meas
         verts = self.current if verts is None else verts
         heads = self.current_heads if heads is None else heads
         mv = self.measure_pose(verts, heads)
@@ -208,6 +279,8 @@ class Session:
     def view_mesh(self, verts):
         """(vertices, triangles) to draw: the lighter copy for a dense mesh."""
         if self.proxy:
+            if len(verts) == self.proxy.n:
+                return verts, self.proxy.tris
             return self.proxy.reduce(verts), self.proxy.tris
         return verts, self.tris
 
@@ -265,7 +338,7 @@ class Session:
             if done:
                 break
         pr(iterations / (iterations + 1), "Final check")
-        self.preview(f, st)
+        self.preview_fast(f, st)
         m = self.remeasure(progress=pr.sub(iterations / (iterations + 1), 1.0))
         off = {n: round(m.widths.get(n, 0) - targets[n], 1) for n in targets
                if targets.get(n) and abs(m.widths.get(n, 0) - targets[n]) > 2}
@@ -283,7 +356,7 @@ class Session:
         return m
 
     def reset(self):
-        self.preview({n: 1.0 for n in self.factors}, 0.0)
+        self.preview_fast({n: 1.0 for n in self.factors}, 0.0)
         self.current_meas = self.base
 
     # -------------------------------------------------------------- export
