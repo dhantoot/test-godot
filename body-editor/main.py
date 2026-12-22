@@ -75,6 +75,7 @@ def main(argv=None):
     p.add_argument("--autorig", action="store_true")
     p.add_argument("--up", default="auto")
     p.add_argument("--screenshot")
+    p.add_argument("--software-gl", action="store_true", help="draw the 3D view without the graphics driver")
     a = p.parse_args(argv)
     if a.selftest:
         return selftest(a.selftest)

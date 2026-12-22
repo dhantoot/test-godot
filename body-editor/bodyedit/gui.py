@@ -171,8 +171,24 @@ class View3D(QtWidgets.QWidget):
         try:
             import pyqtgraph.opengl as gl
             self.gl = gl
-            self.view = gl.GLViewWidget()
+            outer = self
+
+            class SafeView(gl.GLViewWidget):
+                failed = False
+
+                def paintGL(self, *a, **k):
+                    if self.failed:
+                        return
+                    try:
+                        super().paintGL(*a, **k)
+                    except Exception as e:  # old or missing OpenGL driver
+                        self.failed = True
+                        log(f"3D view failed: {e}")
+                        QtCore.QTimer.singleShot(0, outer.show_failure)
+
+            self.view = SafeView()
             self.view.setBackgroundColor((24, 28, 36))
+            self.lay = lay
             lay.addWidget(self.view)
             self.mesh = None
             self.lines = []
@@ -182,6 +198,19 @@ class View3D(QtWidgets.QWidget):
             lab = QtWidgets.QLabel(f"3D view unavailable (OpenGL): {e}")
             lab.setWordWrap(True)
             lay.addWidget(lab)
+
+    def show_failure(self):
+        if not self.ok:
+            return
+        self.ok = False
+        self.view.hide()
+        lab = QtWidgets.QLabel(
+            "The 3D view could not start: this PC's OpenGL driver is too old or missing.\n\n"
+            "Everything else works. To try software drawing, start the editor with\n"
+            "--software-gl, or update the graphics driver.")
+        lab.setAlignment(QtCore.Qt.AlignCenter)
+        lab.setWordWrap(True)
+        self.lay.addWidget(lab)
 
     def show_model(self, session, verts, meas, show_bands=True):
         if not self.ok:
@@ -658,7 +687,7 @@ def log(text):
 
 def run(path=None, screenshot=None):
     import sys
-    if os.environ.get("BODYEDIT_SOFTWARE_GL"):
+    if os.environ.get("BODYEDIT_SOFTWARE_GL") or "--software-gl" in sys.argv:
         QtCore.QCoreApplication.setAttribute(QtCore.Qt.AA_UseSoftwareOpenGL)
 
     def hook(et, ev, tb):

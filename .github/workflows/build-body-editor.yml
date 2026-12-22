@@ -61,6 +61,10 @@ jobs:
           Get-Content shot_log.txt -ErrorAction SilentlyContinue
           Get-ChildItem shot_* -ErrorAction SilentlyContinue
           Get-Content "$env:LOCALAPPDATA\BodyShapeEditor\log.txt" -ErrorAction SilentlyContinue
+          # again with software OpenGL (Qt's own renderer), as a PC without a GPU driver would use
+          $g = Start-Process -FilePath $exe -ArgumentList "dummy.obj", "--software-gl", "--screenshot", "soft.png" -PassThru
+          if (-not $g.WaitForExit(150000)) { $g.Kill() }
+          Get-Content soft_log.txt -ErrorAction SilentlyContinue
 
       # The exe is not kept on GitHub: it goes on a short-lived branch that
       # Claude copies into the project's build folder.
@@ -71,6 +75,7 @@ jobs:
           Copy-Item "dist\$env:EXE_NAME" $drop
           Copy-Item selftest.json $drop
           Copy-Item shot_* $drop -ErrorAction SilentlyContinue
+          Copy-Item soft_* $drop -ErrorAction SilentlyContinue
           Set-Location $drop
           git init -q -b body-editor-exe-drop
           git add -A
