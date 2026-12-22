@@ -54,7 +54,7 @@ def smoothstep(a, b, x):
 
 class Deformer:
     def __init__(self, rest_world, frame: Frame, meas: Measurement, arm_w, arm_roots=None,
-                 depth_strength=1.0):
+                 depth_strength=0.5, keep_chest=True):
         """arm_roots: {side(-1/+1): (x_attach, u_attach)} in frame coordinates,
         e.g. from the shoulder joints of a rig. Without it the attach points
         come from the measurement."""
@@ -64,6 +64,7 @@ class Deformer:
         n = len(rest_world)
         self.arm = np.zeros(n) if arm_w is None else np.clip(arm_w, 0, 1)
         self.depth_strength = depth_strength
+        self.keep_chest = keep_chest
         x, u, z = frame.split(rest_world)
         self.x, self.u, self.z = x, u, z
         self.cx = float(meas.col_to_x(meas.cx))
@@ -111,6 +112,10 @@ class Deformer:
                 continue
             y = self.m.y_pct.get(n, pct if pct is not None else 35.0) / 100.0
             if kind == "torso":
+                if n == 4:
+                    # the shoulder row's edges are the deltoids: its change moves the arms
+                    # (see `attach`), and the chest underneath is left to rows 3 and 5
+                    continue
                 tk.append(y)
                 sk.append(factors[n])
             elif kind == "leg":
@@ -147,9 +152,16 @@ class Deformer:
         zc = np.interp(t, self.zc_t, self.zc)
         z_body = zc + (z - zc) * sd
         # arms: shift with their shoulder
+        if self.keep_chest:
+            # never flatten the chest front to back: between the shoulders and the waist
+            # depth may grow with the width but not shrink
+            c = smoothstep(0.15, 0.20, t) * (1 - smoothstep(0.31, 0.36, t))
+            sd = (1 - c) * sd + c * np.maximum(sd, 1.0)
+            z_body = zc + (z - zc) * sd
         shift = np.zeros(len(x))
+        s4 = factors.get(4, 1.0)
         for side, (xa, ta) in self.attach.items():
-            st = float(pchip(tk, sk, [ta])[0])
+            st = s4
             d = (xa - cx) * (st - 1)
             sel = (x - cx) * side > 0
             shift[sel] = d

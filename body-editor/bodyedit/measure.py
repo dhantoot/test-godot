@@ -459,7 +459,12 @@ def geometric_arm_weight(px, tris, full, cx, n_vert, weld=None):
         out_edge = (col < xa[s]) if s == 0 else (col > xa[s])
         arm += (sel_side & shoulder & out_edge)
         if tpose[s]:
-            continue  # raised arms are all above the armpit
+            # raised arms are above the armpit; only hanging parts (a thumb, a sleeve) reach a little
+            # below it, and they sit well outside the torso
+            below = (ri >= ap) & (ri < ap + int(0.12 * REF_HEIGHT))
+            far = (col < xa[s] - 0.03 * REF_HEIGHT) if s == 0 else (col > xa[s] + 0.03 * REF_HEIGHT)
+            arm += (sel_side & below & far)
+            continue
         # below the armpit, down to the crotch: outside the torso run
         mid = (ri >= ap) & (ri < crotch_row)
         iv = torso_iv[ri]

@@ -19,7 +19,8 @@ log = logs.log
 
 
 class Session:
-    def __init__(self, path, up="auto", apose_angle=45.0, use_apose=True, depth_strength=1.0, progress=None):
+    def __init__(self, path, up="auto", apose_angle=45.0, use_apose=True, depth_strength=0.5, progress=None,
+                 keep_chest=True, max_change=0.4):
         pr = ensure(progress)
         size = os.path.getsize(path) if os.path.exists(path) else 0
         with logs.step("load", file=os.path.basename(path), bytes=size):
@@ -43,6 +44,9 @@ class Session:
             self.apose_angle = apose_angle
             self.use_apose = use_apose
             self.depth_strength = depth_strength
+            self.keep_chest = keep_chest
+            self.max_change = max_change  # largest scale change per band (0.4 = 40 %), None = no limit
+            self.clamped = {}
             pr.sub(0, 0.45)(0.8, "Building the mesh")
             self.rest = self.scene.world_vertices()
             self.tris = self.scene.triangles()
@@ -105,7 +109,8 @@ class Session:
             for r, _, side, _ in pose.arm_chains(sc, self.frame):
                 x, u, _ = self.frame.split(self.heads[r][None])
                 roots[side] = (float(x[0]), float(u[0]))
-        self.deformer = Deformer(self.rest, self.frame, self.base, self.arm_soft, roots, self.depth_strength)
+        self.deformer = Deformer(self.rest, self.frame, self.base, self.arm_soft, roots, self.depth_strength,
+                                 getattr(self, "keep_chest", True))
         self.factors = {n: 1.0 for n, *_ in BANDS if n != 22}
         self.stance_px = 0.0
         self.current = self.rest
@@ -125,6 +130,7 @@ class Session:
     # ------------------------------------------------------------- editing
     def deform(self, factors, stance_px):
         self.deformer.depth_strength = self.depth_strength
+        self.deformer.keep_chest = getattr(self, "keep_chest", True)
         new, jac = self.deformer.apply(factors, stance_px)
         heads = self.heads
         if len(heads):
@@ -164,6 +170,9 @@ class Session:
             t = targets.get(n)
             f[n] = (t / base[n]) if (t and base.get(n)) else 1.0
         st = (targets[22] - base[22]) if targets.get(22) and base.get(22) else 0.0
+        mc = getattr(self, "max_change", None)
+        lo_f, hi_f = (1 - mc, 1 + mc) if mc else (0.25, 4.0)
+        f = {n: float(np.clip(v, lo_f, hi_f)) for n, v in f.items()}
         meas = None
         for it in range(iterations):
             step = pr.sub(it / (iterations + 1), (it + 1) / (iterations + 1), prefix=f"Pass {it + 1}")
@@ -177,7 +186,7 @@ class Session:
                 if t and got > 0:
                     if abs(got - t) > 1.01:
                         done = False
-                    f[n] = float(np.clip(f[n] * t / got, 0.25, 4.0))
+                    f[n] = float(np.clip(f[n] * t / got, lo_f, hi_f))
             if targets.get(22) and meas.widths.get(22):
                 if abs(meas.widths[22] - targets[22]) > 1.01:
                     done = False
@@ -191,6 +200,14 @@ class Session:
         m = self.remeasure(progress=pr.sub(iterations / (iterations + 1), 1.0))
         off = {n: round(m.widths.get(n, 0) - targets[n], 1) for n in targets
                if targets.get(n) and abs(m.widths.get(n, 0) - targets[n]) > 2}
+        # bands held back by the per-band limit
+        self.clamped = {n: round(targets[n] / base[n], 2) for n in f
+                        if targets.get(n) and base.get(n) and n in off
+                        and (f[n] <= lo_f + 1e-6 or f[n] >= hi_f - 1e-6)}
+        if self.clamped:
+            log.warning("Bands limited to a %d %% change (they asked for x%s): %s", round(100 * (mc or 3)),
+                        "/".join(str(v) for v in self.clamped.values()), sorted(self.clamped))
+        log.info("Scale per band: %s", ", ".join(f"{n}:{v:.2f}" for n, v in sorted(f.items())))
         if off:
             log.warning("Bands more than 2 px from target (got - target): %s", off)
         log.debug("Scale factors: %s, stance %+.1f px", {n: round(v, 3) for n, v in f.items()}, st)

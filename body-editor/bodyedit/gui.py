@@ -424,13 +424,36 @@ class Window(QtWidgets.QMainWindow):
         opt.addWidget(QtWidgets.QLabel("Depth follows width"))
         self.depth = QtWidgets.QSlider(QtCore.Qt.Horizontal)
         self.depth.setRange(0, 100)
-        self.depth.setValue(100)
+        self.depth.setValue(50)
         self.depth.setToolTip("How much front-to-back depth scales along with the width (0 = width only)")
         self.depth.valueChanged.connect(self.depth_changed)
         opt.addWidget(self.depth, 1)
-        self.depth_lab = QtWidgets.QLabel("100%")
+        self.depth_lab = QtWidgets.QLabel("50%")
         opt.addWidget(self.depth_lab)
         rl.addLayout(opt)
+        opt2 = QtWidgets.QHBoxLayout()
+        self.keep_chest = QtWidgets.QCheckBox("Keep chest depth")
+        self.keep_chest.setChecked(True)
+        self.keep_chest.setToolTip("Never flatten the chest front to back when the bust or underbust gets "
+                                   "narrower")
+        self.keep_chest.toggled.connect(self.option_changed)
+        opt2.addWidget(self.keep_chest)
+        self.head_rows = QtWidgets.QCheckBox("Presets set head and neck (rows 1-3)")
+        self.head_rows.setChecked(False)
+        self.head_rows.setToolTip("The map's head, cheek and neck widths include each hero's hair.\n"
+                                  "Leave this off to keep your model's own head and neck when loading a preset.")
+        opt2.addWidget(self.head_rows)
+        opt2.addStretch(1)
+        opt2.addWidget(QtWidgets.QLabel("Max change per band"))
+        self.max_change = QtWidgets.QSpinBox()
+        self.max_change.setRange(5, 200)
+        self.max_change.setValue(40)
+        self.max_change.setSuffix(" %")
+        self.max_change.setToolTip("Bands that would need a bigger change than this stop at the limit,\n"
+                                   "so one odd number can't crush or blow up a part of the body")
+        self.max_change.valueChanged.connect(self.option_changed)
+        opt2.addWidget(self.max_change)
+        rl.addLayout(opt2)
         self.move_joints = QtWidgets.QCheckBox("Move rig joints with the shape (keep the skeleton fitted)")
         self.move_joints.setChecked(True)
         rl.addWidget(self.move_joints)
@@ -517,6 +540,9 @@ class Window(QtWidgets.QMainWindow):
             "posed_for_measuring": s.posed, "arms_from": s.base.arm_source, "crotch_pct": s.base.crotch_pct,
             "measured": s.base.widths, "now": s.current_meas.widths, "targets": self.targets,
             "factors": s.factors, "auto_rig": getattr(s, "rig", None) is not None,
+            "options": {"depth": self.depth.value(), "keep_chest": self.keep_chest.isChecked(),
+                        "max_change": self.max_change.value(), "preset_head_rows": self.head_rows.isChecked()},
+            "warnings": getattr(s, "warnings", []),
         }
 
     def run_job(self, title, fn, on_done=None, cancellable=True, on_cancel=None, overlay=True, on_fail=None):
@@ -829,7 +855,8 @@ class Window(QtWidgets.QMainWindow):
             if r != QtWidgets.QMessageBox.Yes:
                 return
         opts = dict(up=self.up_box.currentText(), apose_angle=self.angle.value(),
-                    use_apose=self.apose_box.isChecked(), depth_strength=self.depth.value() / 100)
+                    use_apose=self.apose_box.isChecked(), depth_strength=self.depth.value() / 100,
+                    keep_chest=self.keep_chest.isChecked(), max_change=self.max_change.value() / 100)
 
         def work(pr):
             return Session(path, progress=pr, **opts)
@@ -1003,6 +1030,12 @@ class Window(QtWidgets.QMainWindow):
         self._building = False
         self.preview()
 
+    def option_changed(self, *_):
+        if self.session and not self._building:
+            self.session.keep_chest = self.keep_chest.isChecked()
+            self.session.max_change = self.max_change.value() / 100
+            self.preview()
+
     def depth_changed(self, v):
         self.depth_lab.setText(f"{v}%")
         if self.session and not self._building:
@@ -1028,6 +1061,9 @@ class Window(QtWidgets.QMainWindow):
             self.targets = {n: self.session.base.widths.get(n, 0.0) for n, *_ in BANDS}
         else:
             self.targets = {n: float(v) for n, v in PRESETS[name].items()}
+            if not self.head_rows.isChecked():
+                for n in (1, 2, 3):
+                    self.targets[n] = self.session.base.widths.get(n, 0.0)
         idx = self.preset.findText(name)
         if idx >= 0:
             self.preset.setCurrentIndex(idx)
@@ -1046,6 +1082,9 @@ class Window(QtWidgets.QMainWindow):
                 continue
             cur = s.base.widths.get(n, 0)
             f[n] = (self.targets.get(n, cur) / cur) if cur else 1.0
+            mc = getattr(s, "max_change", None)
+            if mc:
+                f[n] = min(max(f[n], 1 - mc), 1 + mc)
         st = self.targets.get(22, 0) - s.base.widths.get(22, 0) if s.base.widths.get(22) else 0.0
         return f, st
 
@@ -1100,7 +1139,11 @@ class Window(QtWidgets.QMainWindow):
             self._applied_name = None
             head = ("Back to the model's own widths" if name == MODEL_OWN else f"Applied {name}") if name \
                 else "Fitted to your targets"
-            self.toast.show_text(f"{head}\n{msg}", warn=bool(off))
+            clamped = getattr(s, "clamped", {})
+            if clamped:
+                msg += ("\nLimited to the max change: band" + ("s " if len(clamped) > 1 else " ")
+                        + ", ".join(map(str, sorted(clamped))))
+            self.toast.show_text(f"{head}\n{msg}", warn=bool(off), ms=5000 if clamped else 3500)
 
         def undo():
             s.preview(keep_f, keep_st)

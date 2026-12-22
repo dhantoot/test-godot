@@ -31,6 +31,12 @@ class Rig:
     is_arm: list
     idx: np.ndarray          # (N,4)
     w: np.ndarray            # (N,4)
+    basis: np.ndarray | None = None   # Mixamo axes (columns) in world coordinates
+    notes: list | None = None         # things the user should know (e.g. mitten hands)
+
+    def rotations(self, joints=None):
+        from .mixamo_skeleton import orient
+        return orient(self.names, self.parents, self.joints if joints is None else joints, self.basis)
 
 
 def _slab(mask_sel, t, t0, half):
@@ -99,15 +105,24 @@ def build(session, progress=None) -> Rig:
     else:
         facing = 1.0
     left_sign = float(np.sign(np.cross(fr.axis_vec("up"), fr.axis_vec("depth") * facing) @ fr.axis_vec("lat")))
+    if left_sign == 0:
+        left_sign = 1.0
+    # Mixamo's axes (its left, up, front) in this model's (lateral, up, depth) coordinates
+    basis_f = np.array([[left_sign, 0, 0], [0, 1.0, 0], [0, 0, facing]]).T
+    vf = np.stack([x, u, z], 1)
+    notes = []
+    hand_labels = -np.ones(len(verts), dtype=np.int64)
+    finger_info = {}
     for side in (-1, 1):
         sname = "Left" if side == left_sign else "Right"
         sel_arm = (arm >= 0.5) & ((x - cx) * side > 0)
         put(sname + "Shoulder", "Spine2", tn + 0.05, cx + side * 0.025 * H, tz(tn + 0.05))
+        arm_pts = {}
         if sel_arm.sum() > 20:
-            a = verts[sel_arm]
+            a = vf[sel_arm]
             ap = m.armpit_row[0 if side < 0 else 1]
             t_ap = (ap / REF_HEIGHT) if ap else 0.22
-            base = fr.join(np.array([cx]), np.array([m.top - t_ap * H]), np.array([tz(t_ap)]))[0]
+            base = np.array([cx, m.top - t_ap * H, tz(t_ap)])
             d = np.linalg.norm(a - base, axis=1)
             tip = a[np.argmax(d)]
             ax = tip - base
@@ -121,12 +136,43 @@ def build(session, progress=None) -> Rig:
                     return base + ax * (lo + f * (hi - lo))
                 return a[sel].mean(0)
 
-            for name, f, parent, leaf in (("Arm", 0.06, "Shoulder", False), ("ForeArm", 0.42, "Arm", False),
-                                          ("Hand", 0.74, "ForeArm", False), ("HandEnd", 0.99, "Hand", True)):
-                p3 = at(f)
-                px_, pu_, pz_ = fr.split(p3[None])
-                J[sname + name] = (sname + parent, np.array([px_[0], pu_[0], pz_[0]]), leaf, True)
+            # Mixamo proportions: elbow at 35 %, wrist at 70 % of shoulder-to-fingertip
+            for name, f, parent in (("Arm", 0.07, "Shoulder"), ("ForeArm", 0.37, "Arm"), ("Hand", 0.70, "ForeArm")):
+                arm_pts[name] = at(f)
+                J[sname + name] = (sname + parent, arm_pts[name], False, True)
                 order.append(sname + name)
+        else:
+            # no arm found: a stub along the template so the skeleton is complete
+            sh = np.array([cx + side * 0.07 * H, m.top - (tn + 0.06) * H, tz(tn + 0.06)])
+            out = basis_f @ np.array([1.0 if sname == "Left" else -1.0, 0, 0])
+            for name, dist, parent in (("Arm", 0.0, "Shoulder"), ("ForeArm", 0.15, "Arm"), ("Hand", 0.30, "ForeArm")):
+                arm_pts[name] = sh + out * dist * H
+                J[sname + name] = (sname + parent, arm_pts[name], False, True)
+                order.append(sname + name)
+            notes.append(f"No {sname.lower()} arm was found, so its joints are placed from proportions.")
+        hand = arm_pts["Hand"]
+        fdir = hand - arm_pts["ForeArm"]
+        fdir /= max(np.linalg.norm(fdir), 1e-12)
+        from . import fingers
+        try:
+            fj, lab, info = fingers.place(vf, sel_arm, hand, fdir, basis_f, sname, H)
+        except Exception as e:  # never let the fingers stop the rig
+            from . import logs
+            logs.log.error("Finger placement failed on the %s hand: %s", sname, logs.text_of(e))
+            fj, lab, info = fingers._template(sname, hand, basis_f, 0.13 * H / fingers.HAND_TO_MIDDLE_TIP), \
+                -np.ones(len(verts), dtype=np.int64), {"mode": "template", "fingers_found": 0}
+        finger_info[sname] = info
+        hand_labels = np.where(lab >= 0, lab + (0 if sname == "Left" else 10), hand_labels)
+        if info.get("mode") != "detected":
+            notes.append(f"{sname} hand: the fingers aren't separate in the mesh, so finger joints are spread "
+                         "across the hand from Mixamo's proportions; they bend the hand more like a mitten.")
+        from .mixamo_skeleton import FINGERS
+        for f in FINGERS:
+            for k in (1, 2, 3, 4):
+                n = f"{sname}Hand{f}{k}"
+                parent = sname + "Hand" if k == 1 else f"{sname}Hand{f}{k - 1}"
+                J[n] = (parent, fj[n], k == 4, True)
+                order.append(n)
         # legs
         sel_leg = body & ((x - cx) * side > 0) & (t > tc)
         tk = tc + 0.377 * (1 - tc)
@@ -150,8 +196,20 @@ def build(session, progress=None) -> Rig:
     leaf = [J[n][2] for n in names]
     is_arm = [J[n][3] for n in names]
     pr(0.3, "Weighting the skin to the bones")
-    idx, w = _weights(session, names, parents, joints, leaf, is_arm, cx, tc, t, x, pr.sub(0.3, 1.0))
-    return Rig([P + n for n in names], parents, joints, leaf, is_arm, idx, w)
+    idx, w = _weights(session, names, parents, joints, leaf, is_arm, cx, tc, t, x, pr.sub(0.3, 1.0),
+                      hand_labels)
+    basis_w = np.stack([fr.join(*[np.array([c]) for c in basis_f[:, k]])[0] for k in range(3)], 1)
+    rig = Rig([P + n for n in names], parents, joints, leaf, is_arm, idx, w, basis_w, notes)
+    rig.finger_info = finger_info
+    return rig
+
+
+def _finger_id(name):
+    from .mixamo_skeleton import FINGERS
+    for k, f in enumerate(FINGERS):
+        if f"Hand{f}" in name:
+            return k
+    return None
 
 
 def _seg_dist(p, a, b):
@@ -161,7 +219,7 @@ def _seg_dist(p, a, b):
     return np.linalg.norm(p - (a + s[:, None] * ab), axis=1)
 
 
-def _weights(session, names, parents, joints, leaf, is_arm, cx, tc, t, x, pr):
+def _weights(session, names, parents, joints, leaf, is_arm, cx, tc, t, x, pr, hand_labels=None):
     verts = session.rest
     n = len(verts)
     arm = session.arm_soft
@@ -180,15 +238,29 @@ def _weights(session, names, parents, joints, leaf, is_arm, cx, tc, t, x, pr):
             b = joints[names.index("Spine")]
         d = _seg_dist(verts, a, b) / H
         w = 1.0 / (d * d + 1e-4) ** 2
+        # no bone reaches far from itself (keeps e.g. a hand off the spine)
+        w = np.where(d < (0.06 if _finger_id(names[i]) is not None else 0.22), w, 0.0)
         nm = names[i]
         side = 1 if nm.startswith("Left") else (-1 if nm.startswith("Right") else 0)
         lat = (x - cx)
         if is_arm[i]:
             allow = (arm > 0.02) & (lat * side > 0)
+            fid = _finger_id(nm)
+            if hand_labels is not None:
+                base = 0 if nm.startswith("Left") else 10
+                if fid is not None:
+                    # a finger's bones only take that finger's vertices, plus unclaimed palm ones for the base
+                    own = hand_labels == base + fid
+                    palm = hand_labels < 0
+                    allow &= own | (palm if nm.endswith("1") else False)
+                elif nm.endswith("Hand"):
+                    pass
+                else:
+                    allow &= ~((hand_labels >= base) & (hand_labels < base + 5))
         elif nm.endswith(("UpLeg", "Leg", "Foot", "ToeBase")):
             allow = (arm < 0.98) & (lat * side >= -0.01 * H) & (t > tc - 0.08)
         elif nm.endswith("Shoulder"):
-            allow = (lat * side > -0.01 * H) & (t < tc - 0.1)
+            allow = (lat * side > -0.01 * H) & (t < tc - 0.1) & (d < 0.12)
         else:
             allow = (arm < 0.98) & (t < tc + 0.06)
         W[:, i] = np.where(allow, w, 0.0)
@@ -460,9 +532,12 @@ def attach(sc, rig: Rig, world_verts, joints=None):
         if c.props:
             used.add(c.props[0].get())
     ids = [_new_id(used) for _ in rig.names]
+    rots = rig.rotations(joints) if rig.basis is not None else np.array([np.eye(3)] * len(rig.names))
+    from .mixamo_skeleton import euler_xyz
     gl = []
     for i, name in enumerate(rig.names):
         g = np.eye(4)
+        g[:3, :3] = rots[i]
         g[:3, 3] = joints[i]
         gl.append(g)
     size = float(np.ptp(world_verts, axis=0).max()) * 0.02
@@ -472,10 +547,13 @@ def attach(sc, rig: Rig, world_verts, joints=None):
         _p70(at, [("Size", "double", "Number", "", size)])
         add(at, "TypeFlags", "Skeleton")
         p = rig.parents[i]
-        local = joints[i] - (joints[p] if p >= 0 else 0)
+        lm = np.linalg.inv(gl[p]) @ gl[i] if p >= 0 else gl[i]
+        local = lm[:3, 3]
+        lrot = euler_xyz(lm[:3, :3])
         md = add(objs, "Model", fbx_io.L(ids[i]), fbx_io.make_name(doc, name, "Model"), "LimbNode")
         add(md, "Version", fbx_io.I(232))
         _p70(md, [("Lcl Translation", "Lcl Translation", "", "A", *[float(v) for v in local]),
+                  ("Lcl Rotation", "Lcl Rotation", "", "A", *[float(v) for v in lrot]),
                   ("InheritType", "enum", "", "", fbx_io.I(1)),
                   ("DefaultAttributeIndex", "int", "Integer", "", fbx_io.I(0))])
         add(md, "Shading", Prop("C", 1))
@@ -539,9 +617,10 @@ def as_scene_rig(sc, rig: Rig):
     """Let the session treat the auto-rig like a loaded rig (for A-pose measuring)."""
     from .scene import Bone
     sc.bones = []
-    keep = [i for i in range(len(rig.names))]
-    for i in keep:
+    rots = rig.rotations() if rig.basis is not None else [np.eye(3)] * len(rig.names)
+    for i in range(len(rig.names)):
         g = np.eye(4)
+        g[:3, :3] = rots[i]
         g[:3, 3] = rig.joints[i]
         sc.bones.append(Bone(rig.names[i], rig.parents[i], g))
     sc.skin_idx = rig.idx.copy()
