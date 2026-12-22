@@ -1,43 +1,104 @@
 """The editing session the GUI and the command line both drive."""
 from __future__ import annotations
 
+import os
+import time
+
 import numpy as np
 
+from . import logs
 from . import measure as M
+from . import validate as V
 from . import pose
 from . import scene as S
 from .bands import BANDS
 from .deform import Deformer
+from .progress import ensure
+
+log = logs.log
 
 
 class Session:
-    def __init__(self, path, up="auto", apose_angle=45.0, use_apose=True, depth_strength=1.0):
-        self.scene = S.load(path)
-        if not self.scene.parts:
-            raise ValueError("No mesh found in the file.")
-        self.up = up
-        self.apose_angle = apose_angle
-        self.use_apose = use_apose
-        self.depth_strength = depth_strength
-        self.rest = self.scene.world_vertices()
-        self.tris = self.scene.triangles()
-        self.weld = M.weld_index(self.rest)
-        self.prepare()
+    def __init__(self, path, up="auto", apose_angle=45.0, use_apose=True, depth_strength=1.0, progress=None):
+        pr = ensure(progress)
+        size = os.path.getsize(path) if os.path.exists(path) else 0
+        with logs.step("load", file=os.path.basename(path), bytes=size):
+            pr.sub(0, 0.45)(0, f"Checking {os.path.basename(path)}")
+            V.check_file(path)
+            pr.sub(0, 0.45)(0.05, f"Reading {os.path.basename(path)}")
+            t0 = time.perf_counter()
+            try:
+                self.scene = S.load(path)
+            except (V.UserError, MemoryError):
+                raise
+            except Exception as e:
+                log.error("Parser error: %s", logs.text_of(e))
+                raise V.UserError(f"{os.path.basename(path)} couldn't be read. It may be damaged, or use a "
+                                  "feature this tool doesn't support. The details are in the log.") from e
+            self.file_warnings = V.check_scene(self.scene)
+            log.info("Parsed %s in %.2f s: %s", self.scene.kind.upper(), time.perf_counter() - t0,
+                     self.scene.summary())
+            self._log_scene()
+            self.up = up
+            self.apose_angle = apose_angle
+            self.use_apose = use_apose
+            self.depth_strength = depth_strength
+            pr.sub(0, 0.45)(0.8, "Building the mesh")
+            self.rest = self.scene.world_vertices()
+            self.tris = self.scene.triangles()
+            self.weld = M.weld_index(self.rest)
+            log.info("Mesh: %d vertices (%d distinct positions), %d triangles", len(self.rest),
+                     int(self.weld.max()) + 1 if len(self.weld) else 0, len(self.tris))
+            self.prepare(pr.sub(0.45, 1.0))
+
+    def _log_scene(self):
+        sc = self.scene
+        for p in sc.parts:
+            log.info("  mesh %r: %d vertices, %d triangles", p.name, len(p.local), len(p.tris))
+        log.info("  file up axis hint: %s (sign %s), unit scale %s", sc.up_hint, sc.up_sign, sc.unit_scale)
+        if sc.has_skin:
+            arms = sum(b.is_arm for b in sc.bones)
+            log.info("  rig: %d skinned bones (%d arm bones), e.g. %s", len(sc.bones), arms,
+                     ", ".join(b.name for b in sc.bones[:6]))
+            unweighted = int((sc.skin_idx[:, 0] < 0).sum())
+            if unweighted:
+                log.warning("  %d vertices have no skin weights", unweighted)
+        else:
+            log.info("  no rig")
 
     # --------------------------------------------------------------- setup
-    def prepare(self):
+    def prepare(self, progress=None):
+        pr = ensure(progress)
         sc = self.scene
+        t0 = time.perf_counter()
+        pr(0.0, "Choosing the up axis")
         self.frame = M.choose_frame(self.rest, sc.up_hint, sc.up_sign, self.up)
         self.posed = bool(self.use_apose and pose.needs_apose(sc, self.frame))
+        log.info("Frame: up=%s%s lateral=%s depth=%s; arms lowered to A-pose for measuring: %s",
+                 "+-"[self.frame.up_sign < 0], "XYZ"[self.frame.up], "XYZ"[self.frame.lat],
+                 "XYZ"[self.frame.depth], self.posed)
         self.heads = np.array([b.head for b in sc.bones]) if sc.bones else np.zeros((0, 3))
+        if self.posed:
+            pr(0.05, "Lowering the arms to an A-pose")
         mverts = self.measure_pose(self.rest, self.heads)
+        mp = pr.sub(0.1, 0.9)
         if sc.has_skin:
             arm = sc.arm_weight()
-            self.base = M.measure(mverts, self.tris, self.frame, arm_w=arm, arm_source="rig")
+            self.base = M.measure(mverts, self.tris, self.frame, arm_w=arm, arm_source="rig", progress=mp)
             self.arm_soft = arm
         else:
-            self.base = M.measure(mverts, self.tris, self.frame, weld=self.weld)
+            self.base = M.measure(mverts, self.tris, self.frame, weld=self.weld, progress=mp)
+            pr(0.9, "Smoothing the arm boundary")
             self.arm_soft = M.smooth_on_mesh(self.base.arm_w, self.tris, len(self.rest), iters=4, weld=self.weld)
+        b = self.base
+        log.info("Measured in %.2f s: height %.4g units, %.4g px/unit, crotch %s%%, armpit rows %s, arms from %s",
+                 time.perf_counter() - t0, b.height, b.k,
+                 None if b.crotch_pct is None else round(b.crotch_pct, 1), b.armpit_row, b.arm_source)
+        log.info("Widths (px at 2045): %s", ", ".join(f"{n}:{b.widths[n]:.0f}" for n in sorted(b.widths)))
+        self.warnings = list(getattr(self, "file_warnings", [])) + V.check_measurement(self)
+        for wmsg in self.warnings:
+            log.warning("Check: %s", wmsg)
+        pr(0.95, "Getting ready to reshape")
         roots = None
         if sc.has_skin:
             roots = {}
@@ -50,6 +111,7 @@ class Session:
         self.current = self.rest
         self.current_heads = self.heads
         self.current_meas = self.base
+        pr(1.0)
 
     def measure_pose(self, verts, heads):
         if self.posed:
@@ -76,17 +138,24 @@ class Session:
         self.current, self.current_jac, self.current_heads = self.deform(factors, stance_px)
         return self.current
 
-    def remeasure(self, verts=None, heads=None):
+    def remeasure(self, verts=None, heads=None, progress=None):
         verts = self.current if verts is None else verts
         heads = self.current_heads if heads is None else heads
         mv = self.measure_pose(verts, heads)
         self.current_meas = M.measure(mv, self.tris, self.frame, arm_w=self.base.arm_w
-                                      if self.base.arm_w is not None else None, geometric_arms=False)
+                                      if self.base.arm_w is not None else None, geometric_arms=False,
+                                      progress=progress)
         return self.current_meas
 
-    def solve(self, targets, iterations=8):
+    def solve(self, targets, iterations=8, progress=None):
         """targets: {band: px}. Finds scale factors that hit the targets,
         re-measuring after each pass. Returns the final measurement."""
+        pr = ensure(progress)
+        with logs.step("fit", targets=len([t for t in targets.values() if t])):
+            log.debug("Targets: %s", {n: round(v, 1) for n, v in targets.items() if v})
+            return self._solve(targets, iterations, pr)
+
+    def _solve(self, targets, iterations, pr):
         base = self.base.widths
         f = {}
         for n, *_ in BANDS:
@@ -96,35 +165,62 @@ class Session:
             f[n] = (t / base[n]) if (t and base.get(n)) else 1.0
         st = (targets[22] - base[22]) if targets.get(22) and base.get(22) else 0.0
         meas = None
-        for _ in range(iterations):
+        for it in range(iterations):
+            step = pr.sub(it / (iterations + 1), (it + 1) / (iterations + 1), prefix=f"Pass {it + 1}")
+            step(0, "Reshaping")
             self.preview(f, st)
-            meas = self.remeasure()
+            meas = self.remeasure(progress=step.sub(0.2, 1.0))
             done = True
             for n in f:
                 t = targets.get(n)
                 got = meas.widths.get(n, 0)
                 if t and got > 0:
-                    if abs(got - t) > 0.6:
+                    if abs(got - t) > 1.01:
                         done = False
                     f[n] = float(np.clip(f[n] * t / got, 0.25, 4.0))
             if targets.get(22) and meas.widths.get(22):
-                if abs(meas.widths[22] - targets[22]) > 0.6:
+                if abs(meas.widths[22] - targets[22]) > 1.01:
                     done = False
                 st += targets[22] - meas.widths[22]
+            worst = max([abs(meas.widths.get(n, 0) - targets[n]) for n in targets if targets.get(n)] or [0])
+            log.info("  pass %d: worst band %.1f px from its target", it + 1, worst)
             if done:
                 break
+        pr(iterations / (iterations + 1), "Final check")
         self.preview(f, st)
-        return self.remeasure()
+        m = self.remeasure(progress=pr.sub(iterations / (iterations + 1), 1.0))
+        off = {n: round(m.widths.get(n, 0) - targets[n], 1) for n in targets
+               if targets.get(n) and abs(m.widths.get(n, 0) - targets[n]) > 2}
+        if off:
+            log.warning("Bands more than 2 px from target (got - target): %s", off)
+        log.debug("Scale factors: %s, stance %+.1f px", {n: round(v, 3) for n, v in f.items()}, st)
+        return m
 
     def reset(self):
         self.preview({n: 1.0 for n in self.factors}, 0.0)
         self.current_meas = self.base
 
     # -------------------------------------------------------------- export
-    def export(self, path, move_joints=True):
+    def export(self, path, move_joints=True, progress=None):
         """Write the reshaped model. The source file is read again so each
         export starts from the original and edits are never applied twice."""
-        import os
+        pr = ensure(progress)
+        with logs.step("export", file=path):
+            sc = self._export(path, move_joints, pr)
+            log.info("Wrote %s (%d bytes)", path, os.path.getsize(path) if os.path.exists(path) else -1)
+            pr(1.0, "Saved")
+            return sc
+
+    def _export(self, path, move_joints, pr):
+        if os.path.normcase(os.path.abspath(path)) == os.path.normcase(os.path.abspath(self.scene.path)):
+            raise V.UserError("That is the file you opened. Save under a new name so the original stays safe.")
+        if not os.path.exists(self.scene.path):
+            raise V.UserError("The original file was moved or deleted, so it can't be read again for export. "
+                              "Put it back, or open it again from its new place.")
+        folder = os.path.dirname(os.path.abspath(path))
+        if not os.path.isdir(folder):
+            raise V.UserError(f"The folder {folder} doesn't exist.")
+        pr(0.0, "Reading the original file again")
         sc = S.load(self.scene.path)
         if sc.kind == "glb" and os.path.splitext(path)[1].lower() == ".fbx":
             # GLB -> FBX goes through a temporary OBJ (keeps UVs and base textures)
@@ -138,19 +234,48 @@ class Session:
                 autorig.obj_to_fbx(sc, 1)
         if getattr(self, "rig", None) is not None:
             from . import autorig
+            pr(0.3, "Adding the rig")
             autorig.attach(sc, self.rig, self.current, self.current_rig_joints())
+        pr(0.5, "Writing the new vertex positions")
         sc.set_world_vertices(self.current, getattr(self, "current_jac", None))
         if (move_joints and getattr(self, "rig", None) is None and sc.has_skin and sc.kind == "fbx"
                 and len(self.current_heads) == len(sc.bones)):
+            pr(0.65, "Moving the rig joints")
+            moved = np.linalg.norm(self.current_heads - self.heads, axis=1) if len(self.heads) else []
+            log.info("Moving %d joints (largest move %.4g units)", int((np.asarray(moved) > 1e-6).sum()),
+                     float(np.max(moved)) if len(moved) else 0.0)
             sc.move_bones(self.current_heads)
-        sc.save(path)
+        pr(0.8, "Saving the file")
+        pr.no_cancel()
+        ext = os.path.splitext(path)[1].lower()
+        if ext in (".fbx", ".glb"):
+            # write next to the target, then swap in, so a failed save never leaves half a file
+            tmp = os.path.join(os.path.dirname(os.path.abspath(path)),
+                               f".{os.path.basename(path)}.{os.getpid()}.tmp{ext}")
+            try:
+                sc.save(tmp)
+                os.replace(tmp, path)
+            finally:
+                if os.path.exists(tmp):
+                    os.remove(tmp)
+        else:
+            sc.save(path)
         return sc
 
-    def export_mixamo_zip(self, path):
+    def export_mixamo_zip(self, path, progress=None):
         """A zip Mixamo's uploader takes: the reshaped OBJ with its .mtl and
         textures (or the FBX when the source is FBX)."""
-        import os
+        pr = ensure(progress)
+        with logs.step("export mixamo zip", file=path):
+            pr(0.0, "Preparing the Mixamo zip")
+            out = self._mixamo_zip(path, pr)
+            log.info("Wrote %s (%d bytes)", path, os.path.getsize(path))
+            return out
+
+    def _mixamo_zip(self, path, pr):
         import shutil
+        if os.path.normcase(os.path.abspath(path)) == os.path.normcase(os.path.abspath(self.scene.path)):
+            raise V.UserError("That is the file you opened. Save under a new name.")
         import tempfile
         import zipfile
         src = self.scene.path
@@ -200,26 +325,42 @@ class Session:
                     f.write("\n".join(sc.obj_text) + "\n")
             else:
                 out = os.path.join(tmp, base + ".fbx")
-                self.export(out)
+                self.export(out, progress=pr.sub(0.0, 0.8))
                 files = [out]
+            pr(0.85, "Zipping")
+            pr.no_cancel()
+            for fp in files:
+                log.info("  zip <- %s (%d bytes)", os.path.basename(fp), os.path.getsize(fp))
             with zipfile.ZipFile(path, "w", zipfile.ZIP_DEFLATED) as z:
                 for fp in files:
                     z.write(fp, os.path.basename(fp))
+        pr(1.0, "Saved")
         return path
 
     def current_rig_joints(self):
         return self.current_heads
 
-    def autorig(self):
+    def autorig(self, progress=None):
         """Build a basic rig for an unrigged model and use it from now on."""
         from . import autorig
+        pr = ensure(progress)
         if self.scene.has_skin:
             raise ValueError("This model already has a rig.")
-        keep_f, keep_st = dict(self.factors), self.stance_px
-        rig = autorig.build(self)
-        self.rig = rig
-        autorig.as_scene_rig(self.scene, rig)
-        self.prepare()
-        self.preview(keep_f, keep_st)  # keep any reshaping done before rigging
-        self.current_meas = self.remeasure()
-        return rig
+        with logs.step("auto-rig"):
+            keep_f, keep_st = dict(self.factors), self.stance_px
+            pr(0.0, "Placing the joints")
+            rig = autorig.build(self, progress=pr.sub(0.0, 0.5))
+            for n, p, j in zip(rig.names, rig.parents, rig.joints):
+                log.debug("  joint %-26s parent %-3d at %s", n, p, np.round(j, 4).tolist())
+            unbound = int((rig.idx[:, 0] < 0).sum())
+            log.info("Rig: %d joints, %d vertices weighted%s", len(rig.names), len(rig.idx) - unbound,
+                     f", {unbound} without weights" if unbound else "")
+            # the session only changes once the rig is complete, so a cancel above leaves it as it was
+            self.rig = rig
+            autorig.as_scene_rig(self.scene, rig)
+            pr.no_cancel()
+            self.prepare(pr.sub(0.5, 0.85))
+            pr(0.85, "Re-applying your widths")
+            self.preview(keep_f, keep_st)  # keep any reshaping done before rigging
+            self.current_meas = self.remeasure(progress=pr.sub(0.85, 1.0))
+            return rig

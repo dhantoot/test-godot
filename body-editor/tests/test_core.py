@@ -122,3 +122,45 @@ def test_ascii_fbx(tmp_path):
     s2.export(out2)
     s3 = core.Session(out2)
     assert abs(s3.base.widths[10] - b[10] * 1.1) <= 1.5
+
+
+def test_bad_files_give_clear_errors(tmp_path):
+    import pytest
+    from bodyedit.validate import UserError
+    (tmp_path / "empty.fbx").write_bytes(b"")
+    (tmp_path / "junk.fbx").write_bytes(b"hello")
+    (tmp_path / "x.stl").write_text("x")
+    (tmp_path / "nov.obj").write_text("o a\nf 1 2 3\n")
+    for name in ("empty.fbx", "junk.fbx", "x.stl", "nov.obj", "missing.obj"):
+        with pytest.raises(UserError):
+            core.Session(str(tmp_path / name))
+
+
+def test_never_overwrites_the_source(tmp_path):
+    import pytest
+    from bodyedit.validate import UserError
+    src = _dummy(tmp_path)
+    before = open(src).read()
+    s = core.Session(src)
+    s.solve({10: s.base.widths[10] * 1.1})
+    with pytest.raises(UserError):
+        s.export(src)
+    assert open(src).read() == before
+
+
+def test_cancel_leaves_session_usable(tmp_path):
+    from bodyedit.progress import Cancelled, Progress
+    s = core.Session(_dummy(tmp_path))
+    b = s.base.widths
+    calls = {"n": 0}
+
+    def stop():
+        calls["n"] += 1
+        return calls["n"] > 5
+    try:
+        s.solve({10: b[10] * 1.2}, progress=Progress(cancelled=stop))
+        raise AssertionError("should have been cancelled")
+    except Cancelled:
+        pass
+    m = s.solve({10: b[10] * 1.1})
+    assert abs(m.widths[10] - b[10] * 1.1) <= 1.5

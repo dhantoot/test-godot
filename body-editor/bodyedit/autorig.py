@@ -37,7 +37,9 @@ def _slab(mask_sel, t, t0, half):
     return mask_sel & (np.abs(t - t0) < half)
 
 
-def build(session) -> Rig:
+def build(session, progress=None) -> Rig:
+    from .progress import ensure
+    pr = ensure(progress)
     m = session.base
     fr = session.frame
     verts = session.rest
@@ -147,7 +149,8 @@ def build(session) -> Rig:
                        for n in names])
     leaf = [J[n][2] for n in names]
     is_arm = [J[n][3] for n in names]
-    idx, w = _weights(session, names, parents, joints, leaf, is_arm, cx, tc, t, x)
+    pr(0.3, "Weighting the skin to the bones")
+    idx, w = _weights(session, names, parents, joints, leaf, is_arm, cx, tc, t, x, pr.sub(0.3, 1.0))
     return Rig([P + n for n in names], parents, joints, leaf, is_arm, idx, w)
 
 
@@ -158,7 +161,7 @@ def _seg_dist(p, a, b):
     return np.linalg.norm(p - (a + s[:, None] * ab), axis=1)
 
 
-def _weights(session, names, parents, joints, leaf, is_arm, cx, tc, t, x):
+def _weights(session, names, parents, joints, leaf, is_arm, cx, tc, t, x, pr):
     verts = session.rest
     n = len(verts)
     arm = session.arm_soft
@@ -169,7 +172,8 @@ def _weights(session, names, parents, joints, leaf, is_arm, cx, tc, t, x):
     skinned = [i for i in range(len(names)) if not leaf[i]]
     W = np.zeros((n, len(names)))
     H = session.base.height
-    for i in skinned:
+    for k, i in enumerate(skinned):
+        pr(0.6 * k / max(len(skinned), 1), f"Weighting the skin: {names[i]}")
         a = joints[i]
         b = joints[kids[i][0]] if kids[i] else a
         if names[i] == "Hips":
@@ -200,6 +204,7 @@ def _weights(session, names, parents, joints, leaf, is_arm, cx, tc, t, x):
     if empty.any():
         nearest = np.argmin(np.linalg.norm(verts[empty, None] - joints[None, skinned], axis=2), axis=1)
         W[np.nonzero(empty)[0], np.array(skinned)[nearest]] = 1.0
+    pr(0.7, "Smoothing the skin weights")
     W = _smooth_weights(W, session.tris, iters=6, weld=session.weld)
     W = _top_k(W, 4)
     W /= np.maximum(W.sum(1, keepdims=True), 1e-12)

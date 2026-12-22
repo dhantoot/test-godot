@@ -42,6 +42,10 @@ def selftest(report):
             res["qt"] = str(e)
     except Exception:
         res["error"] = traceback.format_exc()
+    from bodyedit import logs
+    res["log_file"] = logs.log_file()
+    if res.get("error"):
+        logs.log.error("selftest failed:\n%s", res["error"])
     with open(report, "w") as f:
         json.dump(res, f, indent=1)
     return 0 if res["ok"] else 1
@@ -76,7 +80,11 @@ def main(argv=None):
     p.add_argument("--up", default="auto")
     p.add_argument("--screenshot")
     p.add_argument("--software-gl", action="store_true", help="draw the 3D view without the graphics driver")
+    p.add_argument("--verbose", action="store_true", help="debug detail in the log")
     a = p.parse_args(argv)
+    from bodyedit import logs
+    logs.setup(verbose=a.verbose, console=bool(a.reshape))
+    logs.log.info("command line: %s", " ".join(sys.argv[1:]))
     if a.selftest:
         return selftest(a.selftest)
     if a.reshape:

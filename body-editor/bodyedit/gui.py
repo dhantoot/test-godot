@@ -2,14 +2,16 @@
 from __future__ import annotations
 
 import os
+import time
 import traceback
 
 import numpy as np
 from PySide6 import QtCore, QtGui, QtWidgets
 
-from . import __version__
+from . import __version__, logs
 from .bands import BANDS, PRESET_NAMES, PRESETS, REF_HEIGHT
 from .core import Session
+from .widgets import LogPanel, ProgressOverlay, Worker
 
 GREEN = QtGui.QColor(60, 220, 140)
 ORANGE = QtGui.QColor(240, 150, 60)
@@ -175,6 +177,17 @@ class View3D(QtWidgets.QWidget):
 
             class SafeView(gl.GLViewWidget):
                 failed = False
+                logged = False
+
+                def initializeGL(self, *a, **k):
+                    try:
+                        from OpenGL import GL
+                        info = {k_: GL.glGetString(v).decode("ascii", "replace") for k_, v in
+                                (("version", GL.GL_VERSION), ("renderer", GL.GL_RENDERER), ("vendor", GL.GL_VENDOR))}
+                        logs.log.info("OpenGL: %s | %s | %s", info["version"], info["renderer"], info["vendor"])
+                    except Exception as e:
+                        logs.log.warning("Could not read OpenGL info: %s", e)
+                    super().initializeGL(*a, **k)
 
                 def paintGL(self, *a, **k):
                     if self.failed:
@@ -183,7 +196,7 @@ class View3D(QtWidgets.QWidget):
                         super().paintGL(*a, **k)
                     except Exception as e:  # old or missing OpenGL driver
                         self.failed = True
-                        log(f"3D view failed: {e}")
+                        logs.log.error("3D view failed: %s\n%s", e, traceback.format_exc())
                         QtCore.QTimer.singleShot(0, outer.show_failure)
 
             self.view = SafeView()
@@ -310,6 +323,13 @@ class Window(QtWidgets.QMainWindow):
         self.act_export = tb.addAction("Export…", self.export_file)
         self.act_zip = tb.addAction("Export Mixamo zip…", self.export_zip)
         tb.addSeparator()
+        self.act_undo = tb.addAction("Undo", self.undo)
+        self.act_undo.setShortcut(QtGui.QKeySequence.Undo)
+        self.act_redo = tb.addAction("Redo", self.redo)
+        self.act_redo.setShortcuts([QtGui.QKeySequence.Redo, QtGui.QKeySequence("Ctrl+Y")])
+        self.act_undo.setEnabled(False)
+        self.act_redo.setEnabled(False)
+        tb.addSeparator()
         self.act_rig = tb.addAction("Auto-rig", self.autorig)
         tb.addSeparator()
         tb.addWidget(QtWidgets.QLabel(" Up axis "))
@@ -343,6 +363,12 @@ class Window(QtWidgets.QMainWindow):
         self.info = QtWidgets.QLabel("Open an OBJ, FBX or GLB model to start.")
         self.info.setWordWrap(True)
         rl.addWidget(self.info)
+        self.warn_box = QtWidgets.QLabel()
+        self.warn_box.setWordWrap(True)
+        self.warn_box.setStyleSheet("QLabel { color: rgb(240,179,90); background: rgba(240,179,90,22);"
+                                    " border: 1px solid rgba(240,179,90,70); border-radius: 6px; padding: 6px; }")
+        self.warn_box.hide()
+        rl.addWidget(self.warn_box)
 
         row = QtWidgets.QHBoxLayout()
         row.addWidget(QtWidgets.QLabel("Preset"))
@@ -422,28 +448,345 @@ class Window(QtWidgets.QMainWindow):
         split.setSizes([880, 620])
         self.setCentralWidget(split)
         self.status = self.statusBar()
+        self.sbar = QtWidgets.QProgressBar()
+        self.sbar.setFixedWidth(180)
+        self.sbar.setFixedHeight(12)
+        self.sbar.setTextVisible(False)
+        self.sbar.hide()
+        self.status.addPermanentWidget(self.sbar)
+
+        # diagnostics log, docked at the bottom
+        self.log_panel = LogPanel(self.session_report)
+        self.log_dock = QtWidgets.QDockWidget("Diagnostics log", self)
+        self.log_dock.setObjectName("log")
+        self.log_dock.setWidget(self.log_panel)
+        self.addDockWidget(QtCore.Qt.BottomDockWidgetArea, self.log_dock)
+        self.log_dock.hide()
+        tb.addSeparator()
+        act = self.log_dock.toggleViewAction()
+        act.setText("Log")
+        act.setToolTip("Show the diagnostics log")
+        tb.addAction(act)
+
+        self.overlay = ProgressOverlay(self)  # child of the window, not of the splitter
+        self.overlay.cancel_clicked.connect(self.cancel_job)
+        self.job = None
+        self.show_timer = QtCore.QTimer(self)
+        self.show_timer.setSingleShot(True)
+        self.show_timer.timeout.connect(self._show_overlay)
+        self.pending_measure = False
+        self.pending_preview = False
+        self.history, self.hpos, self.dirty = [], 0, False
+        self.setAcceptDrops(True)
+        self.act_open.setShortcut(QtGui.QKeySequence.Open)
+        self.act_open.setToolTip("Open an FBX, OBJ or GLB model (Ctrl+O), or drop one on the window")
         self.set_enabled(False)
+        self.update_hints()
 
     # ------------------------------------------------------------ helpers
     def set_enabled(self, on):
         for w in (self.act_export, self.act_zip, self.act_rig, self.fit_btn, self.table):
             w.setEnabled(on)
 
-    def busy(self, msg):
-        self.status.showMessage(msg)
-        QtWidgets.QApplication.setOverrideCursor(QtCore.Qt.WaitCursor)
-        QtWidgets.QApplication.processEvents()
+    def resizeEvent(self, e):
+        super().resizeEvent(e)
+        if self.overlay.isVisible():
+            self.overlay.setGeometry(self.centralWidget().geometry())
 
-    def done(self, msg=""):
-        QtWidgets.QApplication.restoreOverrideCursor()
-        self.status.showMessage(msg, 8000)
+    def session_report(self):
+        s = self.session
+        if s is None:
+            return {"model": None}
+        return {
+            "file": os.path.basename(s.scene.path), "summary": s.scene.summary(), "kind": s.scene.kind,
+            "frame": {"up": "XYZ"[s.frame.up], "up_sign": s.frame.up_sign, "lat": "XYZ"[s.frame.lat]},
+            "posed_for_measuring": s.posed, "arms_from": s.base.arm_source, "crotch_pct": s.base.crotch_pct,
+            "measured": s.base.widths, "now": s.current_meas.widths, "targets": self.targets,
+            "factors": s.factors, "auto_rig": getattr(s, "rig", None) is not None,
+        }
 
-    def error(self, title, exc):
-        QtWidgets.QApplication.restoreOverrideCursor()
-        log(f"{title}: {exc}\n{traceback.format_exc()}")
+    def run_job(self, title, fn, on_done=None, cancellable=True, on_cancel=None, overlay=True, on_fail=None):
+        """Run fn(progress) on a worker thread. The window stays responsive;
+        the overlay appears if the work takes longer than a moment."""
+        if self.job is not None:
+            logs.log.debug("job %r skipped: %r still running", title, self.job.title)
+            return False
+        w = Worker(title, fn, self)
+        self.job = w
+        self._job_overlay = overlay
+        self._job_cancellable = cancellable
+        if overlay:
+            self.menu_lock(True)
+            self.show_timer.start(150)
+        self.sbar.setRange(0, 0)
+        self.sbar.show()
+        self.status.showMessage(title + "…")
+
+        def prog(f, t):
+            if overlay:
+                self.overlay.set_progress(f, t)
+            if f >= 0:
+                self.sbar.setRange(0, 1000)
+                self.sbar.setValue(int(f * 1000))
+            if t:
+                self.status.showMessage(f"{title}: {t}")
+
+        def end():
+            self.show_timer.stop()
+            self.overlay.finish()
+            self.sbar.hide()
+            if overlay:
+                self.menu_lock(False)
+            self.job = None
+            w.deleteLater()
+            self.update_undo()
+
+        def ok(r):
+            end()
+            if on_done:
+                try:
+                    on_done(r)
+                except Exception as e:
+                    self.error(f"{title} failed", e, traceback.format_exc())
+            self._after_job()
+
+        def bad(msg, tb, user):
+            end()
+            if on_fail:
+                on_fail()
+            if user:
+                self.notice(title, msg)
+            else:
+                self.error(f"{title} failed", msg, tb)
+            self._after_job()
+
+        def stopped():
+            end()
+            self.status.showMessage(f"{title}: cancelled", 6000)
+            if on_cancel:
+                on_cancel()
+            self._after_job()
+
+        w.progressed.connect(prog)
+        w.succeeded.connect(ok)
+        w.failed.connect(bad)
+        w.stopped.connect(stopped)
+        logs.log.info("job started: %s", title)
+        w.start()
+        return True
+
+    def _show_overlay(self):
+        if self.job is not None and self._job_overlay:
+            self.overlay.start(self.job.title, self._job_cancellable)
+            self.overlay.setGeometry(self.centralWidget().geometry())
+            # replay the latest step text
+            self.overlay.set_progress(-1, self.status.currentMessage().split(": ", 1)[-1])
+
+    def _after_job(self):
+        if self.job is not None:
+            return
+        if self.pending_preview:
+            self.pending_preview = self.pending_measure = False
+            self.preview()
+        elif self.pending_measure:
+            self.pending_measure = False
+            self.remeasure()
+
+    def cancel_job(self):
+        if self.job is not None:
+            logs.log.info("cancel requested: %s", self.job.title)
+            self.job.cancel()
+
+    def menu_lock(self, on):
+        """While a job runs, the toolbar is off and the overlay covers the rest."""
+        tb = self.findChild(QtWidgets.QToolBar)
+        if tb is not None:
+            tb.setEnabled(not on)
+
+    def wait_jobs(self, timeout=120):
+        t0 = time.time()
+        while (self.job is not None or self.show_timer.isActive()) and time.time() - t0 < timeout:
+            QtWidgets.QApplication.processEvents(QtCore.QEventLoop.AllEvents, 50)
+            time.sleep(0.01)
+
+    def error(self, title, exc, tb=None):
+        msg = str(exc)
+        if tb is None and isinstance(exc, BaseException):
+            tb = logs.text_of(exc)
+        logs.log.error("%s: %s%s", title, msg, ("\n" + tb) if tb else "")
+        self.status.showMessage(f"{title}: {msg}", 10000)
         if self.quiet:
             return
-        QtWidgets.QMessageBox.critical(self, title, f"{exc}")
+        box = QtWidgets.QMessageBox(self)
+        box.setIcon(QtWidgets.QMessageBox.Critical)
+        box.setWindowTitle(title)
+        box.setText(f"<b>{title}</b>")
+        box.setInformativeText(msg + "\n\nThe full details are in the diagnostics log.")
+        if tb:
+            box.setDetailedText(tb)
+        open_btn = box.addButton("Open log folder", QtWidgets.QMessageBox.ActionRole)
+        show_btn = box.addButton("Show log", QtWidgets.QMessageBox.ActionRole)
+        box.addButton(QtWidgets.QMessageBox.Close)
+        box.exec()
+        if box.clickedButton() is open_btn:
+            self.log_panel.open_folder()
+        elif box.clickedButton() is show_btn:
+            self.log_dock.show()
+
+    def notice(self, title, msg):
+        """A problem the user can fix: plain words, no technical details."""
+        logs.log.warning("%s: %s", title, msg)
+        self.status.showMessage(msg, 12000)
+        if not self.quiet:
+            QtWidgets.QMessageBox.warning(self, title, msg)
+
+    # -------------------------------------------------------- undo / redo
+    def snapshot(self):
+        return {"targets": dict(self.targets), "depth": self.depth.value()}
+
+    def record(self, label="edit"):
+        """Remember the current widths for undo, and autosave them for this model."""
+        if not self.session:
+            return
+        snap = self.snapshot()
+        if self.history and self.history[self.hpos] == snap:
+            return
+        del self.history[self.hpos + 1:]
+        self.history.append(snap)
+        if len(self.history) > 200:
+            self.history.pop(0)
+        self.hpos = len(self.history) - 1
+        self.dirty = self.hpos > 0
+        logs.log.debug("history: %s (%d steps)", label, len(self.history))
+        self.update_undo()
+        self.autosave()
+
+    def update_undo(self):
+        can_undo = self.session is not None and self.hpos > 0
+        can_redo = self.session is not None and self.hpos < len(self.history) - 1
+        self.act_undo.setEnabled(can_undo and self.job is None)
+        self.act_redo.setEnabled(can_redo and self.job is None)
+        self.act_undo.setToolTip("Undo the last width change (Ctrl+Z)" if can_undo else "Nothing to undo yet")
+        self.act_redo.setToolTip("Redo (Ctrl+Y)" if can_redo else "Nothing to redo")
+
+    def undo(self):
+        if self.hpos > 0 and self.job is None:
+            self.hpos -= 1
+            self.restore(self.history[self.hpos])
+
+    def redo(self):
+        if self.hpos < len(self.history) - 1 and self.job is None:
+            self.hpos += 1
+            self.restore(self.history[self.hpos])
+
+    def restore(self, snap):
+        self.targets = dict(snap["targets"])
+        self._building = True
+        self.depth.setValue(snap["depth"])
+        self._building = False
+        self.session.depth_strength = snap["depth"] / 100
+        self.fill_table()
+        self.update_undo()
+        self.preview(record=False)
+        self.autosave()
+
+    def autosave_path(self):
+        import hashlib
+        key = hashlib.sha1(os.path.abspath(self.session.scene.path).lower().encode()).hexdigest()[:16]
+        d = os.path.join(os.path.dirname(logs.log_dir()), "autosave")
+        os.makedirs(d, exist_ok=True)
+        return os.path.join(d, key + ".json")
+
+    def autosave(self):
+        import json
+        try:
+            with open(self.autosave_path(), "w", encoding="utf-8") as f:
+                json.dump({"file": self.session.scene.path, "saved": time.strftime("%Y-%m-%d %H:%M"),
+                           **self.snapshot()}, f)
+        except Exception as e:
+            logs.log.warning("Autosave failed: %s", e)
+
+    def offer_restore(self):
+        import json
+        try:
+            p = self.autosave_path()
+            if not os.path.exists(p):
+                return
+            data = json.load(open(p, encoding="utf-8"))
+            tg = {int(k): float(v) for k, v in data.get("targets", {}).items()}
+        except Exception as e:
+            logs.log.warning("Couldn't read the autosave: %s", e)
+            return
+        base = self.session.base.widths
+        if not tg or all(abs(tg.get(n, base.get(n, 0)) - base.get(n, 0)) < 0.5 for n in base):
+            return
+        if self.quiet:
+            return
+        r = QtWidgets.QMessageBox.question(
+            self, "Restore your widths?",
+            f"You changed the widths of this model before (saved {data.get('saved', 'earlier')}).\n"
+            "Restore those changes?", QtWidgets.QMessageBox.Yes | QtWidgets.QMessageBox.No)
+        if r == QtWidgets.QMessageBox.Yes:
+            logs.log.info("Restoring autosaved widths")
+            self.record("restore")
+            self.targets.update(tg)
+            self._building = True
+            self.depth.setValue(int(data.get("depth", 100)))
+            self._building = False
+            self.session.depth_strength = self.depth.value() / 100
+            self.fill_table()
+            self.record("autosave restored")
+            self.fit()
+
+    # -------------------------------------------------------- safety nets
+    def closeEvent(self, e):
+        if self.job is not None:
+            r = QtWidgets.QMessageBox.question(self, "Work still running",
+                                               f"{self.job.title} is still running. Stop it and quit?")
+            if r != QtWidgets.QMessageBox.Yes:
+                e.ignore()
+                return
+            self.job.cancel()
+            self.job.wait(5000)
+        if self.dirty and not self.quiet:
+            r = QtWidgets.QMessageBox.question(
+                self, "Quit without exporting?",
+                "Your width changes aren't exported yet. They're kept, and you'll be offered them the next "
+                "time you open this model.\n\nQuit now?")
+            if r != QtWidgets.QMessageBox.Yes:
+                e.ignore()
+                return
+        logs.log.info("Window closed")
+        e.accept()
+
+    def dragEnterEvent(self, e):
+        if e.mimeData().hasUrls():
+            e.acceptProposedAction()
+
+    def dropEvent(self, e):
+        urls = [u.toLocalFile() for u in e.mimeData().urls() if u.isLocalFile()]
+        if urls and self.job is None:
+            self.open_file(urls[0])
+
+    def update_hints(self):
+        """Explain why a button is off, right on its tooltip."""
+        s = self.session
+        busy = self.job is not None
+        if s is None:
+            why = "Open a model first"
+            for a in (self.act_export, self.act_zip, self.act_rig):
+                a.setToolTip(why)
+            self.fit_btn.setToolTip(why)
+            return
+        self.act_export.setToolTip("Save the reshaped model" if not busy else "Wait for the current work")
+        self.act_zip.setToolTip("A zip to upload on mixamo.com (reshape before rigging)")
+        if s.scene.has_skin:
+            self.act_rig.setEnabled(False)
+            self.act_rig.setToolTip("This model already has a rig"
+                                    + (" (auto-rig added)" if getattr(s, "rig", None) is not None else ""))
+        else:
+            self.act_rig.setToolTip("Add a basic Mixamo-named rig to a model that has none")
+        self.fit_btn.setToolTip("Re-measure and correct until every band hits its target")
 
     # -------------------------------------------------------------- files
     def open_file(self, path=None):
@@ -452,15 +795,36 @@ class Window(QtWidgets.QMainWindow):
                                                             "3D models (*.fbx *.obj *.glb);;All files (*)")
         if not path:
             return
+        from .validate import UserError, check_file
         try:
-            self.busy(f"Loading {os.path.basename(path)}…")
-            self.session = Session(path, up=self.up_box.currentText(), apose_angle=self.angle.value(),
-                                   use_apose=self.apose_box.isChecked(),
-                                   depth_strength=self.depth.value() / 100)
+            check_file(path)
+        except UserError as e:
+            self.notice("Can't open this file", str(e))
+            return
+        if self.dirty and not self.quiet:
+            r = QtWidgets.QMessageBox.question(
+                self, "Open another model?",
+                "Your width changes to this model aren't exported yet. They're kept and offered again "
+                "the next time you open it.\n\nOpen the other model?")
+            if r != QtWidgets.QMessageBox.Yes:
+                return
+        opts = dict(up=self.up_box.currentText(), apose_angle=self.angle.value(),
+                    use_apose=self.apose_box.isChecked(), depth_strength=self.depth.value() / 100)
+
+        def work(pr):
+            return Session(path, progress=pr, **opts)
+
+        def done(sess):
+            self.session = sess
             self.after_load()
-            self.done("Loaded")
-        except Exception as e:
-            self.error("Could not open the model", e)
+            self.history, self.hpos, self.dirty = [], 0, False
+            self.record("opened")
+            self.dirty = False
+            self.status.showMessage(f"Loaded {os.path.basename(path)}", 8000)
+            self.setWindowTitle(f"Body Shape Editor {__version__} - {os.path.basename(path)}")
+            self.offer_restore()
+
+        self.run_job(f"Opening {os.path.basename(path)}", work, done)
 
     def after_load(self):
         s = self.session
@@ -469,6 +833,7 @@ class Window(QtWidgets.QMainWindow):
         self.set_enabled(True)
         self.act_rig.setEnabled(not s.scene.has_skin)
         self.update_info()
+        self.update_hints()
         self.refresh_views(s.base)
 
     def update_info(self):
@@ -486,24 +851,20 @@ class Window(QtWidgets.QMainWindow):
             lines.append("Auto-rig added: export as FBX to keep it.")
         if s.base.crotch_pct:
             lines.append(f"Crotch at {s.base.crotch_pct:.1f} % of height.")
-        if sc.kind == "glb" and getattr(sc, "glb_skinned", False):
-            lines.append("This GLB has a rig: the shape is saved, joints are not moved.")
         self.info.setText("\n".join(lines))
+        warns = getattr(s, "warnings", [])
+        self.warn_box.setVisible(bool(warns))
+        self.warn_box.setText("\n".join("⚠ " + w for w in warns))
 
     def reload_frame(self, *_):
-        if not self.session:
+        if not self.session or self.job is not None:
             return
-        try:
-            self.busy("Measuring…")
-            s = self.session
-            s.up = self.up_box.currentText()
-            s.use_apose = self.apose_box.isChecked()
-            s.apose_angle = self.angle.value()
-            s.prepare()
-            self.after_load()
-            self.done("Measured")
-        except Exception as e:
-            self.error("Could not measure", e)
+        s = self.session
+        s.up = self.up_box.currentText()
+        s.use_apose = self.apose_box.isChecked()
+        s.apose_angle = self.angle.value()
+        # measuring again changes the session as it goes, so it always runs to the end
+        self.run_job("Measuring", lambda pr: s.prepare(pr), lambda _: self.after_load(), cancellable=False)
 
     def export_file(self):
         if not self.session:
@@ -525,18 +886,24 @@ class Window(QtWidgets.QMainWindow):
                                                           ";;".join(dict.fromkeys(filters)))
         if not path:
             return
-        try:
-            self.busy("Exporting…")
-            if not os.path.splitext(path)[1]:
-                path += _default_ext(s)
-            s.export(path, move_joints=self.move_joints.isChecked())
-            self.done(f"Saved {path}")
+        if not os.path.splitext(path)[1]:
+            path += _default_ext(s)
+        if os.path.normcase(os.path.abspath(path)) == os.path.normcase(os.path.abspath(s.scene.path)):
+            self.notice("Choose another name", "That is the file you opened. Save under a new name so the "
+                                               "original stays safe.")
+            return
+        move = self.move_joints.isChecked()
+
+        def done(_):
+            self.dirty = False
+            self.status.showMessage(f"Saved {path}", 10000)
             note = ""
             if rigged and path.lower().endswith(".obj"):
                 note = "\n\nOBJ files hold no rig. Export FBX to keep the skeleton."
-            QtWidgets.QMessageBox.information(self, "Exported", f"Saved {path}{note}")
-        except Exception as e:
-            self.error("Could not export", e)
+            if not self.quiet:
+                QtWidgets.QMessageBox.information(self, "Exported", f"Saved {path}{note}")
+
+        self.run_job("Exporting", lambda pr: s.export(path, move_joints=move, progress=pr), done)
 
     def export_zip(self):
         if not self.session:
@@ -545,33 +912,35 @@ class Window(QtWidgets.QMainWindow):
         path, _ = QtWidgets.QFileDialog.getSaveFileName(self, "Export Mixamo zip", base, "Zip (*.zip)")
         if not path:
             return
-        try:
-            self.busy("Writing the Mixamo zip…")
-            self.session.export_mixamo_zip(path)
-            self.done(f"Saved {path}")
-            QtWidgets.QMessageBox.information(self, "Exported", f"Saved {path}\n\nUpload this zip on mixamo.com.")
-        except Exception as e:
-            self.error("Could not export", e)
+        s = self.session
+
+        def done(_):
+            self.dirty = False
+            self.status.showMessage(f"Saved {path}", 10000)
+            if not self.quiet:
+                QtWidgets.QMessageBox.information(self, "Exported",
+                                                  f"Saved {path}\n\nUpload this zip on mixamo.com.")
+
+        self.run_job("Writing the Mixamo zip", lambda pr: s.export_mixamo_zip(path, progress=pr), done)
 
     def autorig(self):
         s = self.session
         if not s or s.scene.has_skin:
             return
-        try:
-            self.busy("Building a rig…")
-            keep = dict(self.targets)
-            s.autorig()
+        keep = dict(self.targets)
+
+        def done(_):
             self.after_load()
             self.targets = keep
             self.fill_table()
+            if not self.quiet:
+                QtWidgets.QMessageBox.information(
+                    self, "Auto-rig",
+                    "A basic Mixamo-named rig was added (27 joints, no fingers).\n"
+                    "Export as FBX to keep it. For animation-quality weights, Mixamo's own rig is still better.")
             self.fit()
-            self.done("Rig added. Export as FBX to keep it.")
-            QtWidgets.QMessageBox.information(
-                self, "Auto-rig",
-                "A basic Mixamo-named rig was added (27 joints, no fingers).\n"
-                "Export as FBX to keep it. For animation-quality weights, Mixamo's own rig is still better.")
-        except Exception as e:
-            self.error("Auto-rig failed", e)
+
+        self.run_job("Building a rig", lambda pr: s.autorig(progress=pr), done)
 
     # -------------------------------------------------------------- table
     def fill_table(self):
@@ -615,7 +984,7 @@ class Window(QtWidgets.QMainWindow):
 
     def depth_changed(self, v):
         self.depth_lab.setText(f"{v}%")
-        if self.session:
+        if self.session and not self._building:
             self.session.depth_strength = v / 100
             self.preview()
 
@@ -623,6 +992,7 @@ class Window(QtWidgets.QMainWindow):
         if not self.session:
             return
         name = self.preset.currentText()
+        logs.log.info("Preset: %s", name)
         if name == "(current)":
             self.targets = {n: self.session.base.widths.get(n, 0.0) for n, *_ in BANDS}
         else:
@@ -641,48 +1011,69 @@ class Window(QtWidgets.QMainWindow):
         st = self.targets.get(22, 0) - s.base.widths.get(22, 0) if s.base.widths.get(22) else 0.0
         return f, st
 
-    def preview(self):
+    def preview(self, record=True):
         s = self.session
+        if self.job is not None:  # the shape is being worked on; update again when it's done
+            self.pending_preview = True
+            return
         f, st = self.factors()
         s.preview(f, st)
         self.v3d.show_model(s, s.current, None, show_bands=False)
+        self._record_next = record
         self.timer.start()
 
     def remeasure(self):
         s = self.session
         if not s:
             return
-        try:
-            m = s.remeasure()
+        if getattr(self, "_record_next", False):
+            self._record_next = False
+            self.record("width change")
+        if self.job is not None:
+            self.pending_measure = True
+            return
+
+        def done(m):
             for n, *_ in BANDS:
                 self.now_items[n].setText(f"{m.widths.get(n, 0):.0f}")
             self.refresh_views(m)
-        except Exception as e:
-            self.error("Could not measure", e)
+
+        # quick: shown in the status bar only, so dragging a slider never flashes the overlay
+        self.run_job("Measuring", lambda pr: s.remeasure(progress=pr), done, overlay=False)
 
     def fit(self):
         s = self.session
         if not s:
             return
-        try:
-            self.busy("Fitting to the targets…")
-            m = s.solve({n: v for n, v in self.targets.items() if v})
+        keep_f, keep_st = dict(s.factors), s.stance_px
+        targets = {n: v for n, v in self.targets.items() if v}
+
+        def done(m):
             for n, *_ in BANDS:
                 self.now_items[n].setText(f"{m.widths.get(n, 0):.0f}")
             self.refresh_views(m)
             off = [n for n, *_ in BANDS if self.targets.get(n) and abs(m.widths.get(n, 0) - self.targets[n]) > 2]
-            self.done("All bands within 2 px of their targets" if not off else
-                      "Close, but bands " + ", ".join(map(str, off)) + " are more than 2 px off")
-        except Exception as e:
-            self.error("Could not fit", e)
+            self.record("fit")
+            self.status.showMessage("All bands within 2 px of their targets" if not off else
+                                    "Close, but bands " + ", ".join(map(str, off)) + " are more than 2 px off",
+                                    10000)
+
+        def undo():
+            s.preview(keep_f, keep_st)
+            self.v3d.show_model(s, s.current, None, show_bands=False)
+            self.pending_measure = True
+
+        self.run_job("Fitting to the targets", lambda pr: s.solve(targets, progress=pr), done,
+                     on_cancel=undo, on_fail=undo)
 
     def reset(self):
-        if not self.session:
+        if not self.session or self.job is not None:
             return
         self.session.reset()
         self.targets = {n: self.session.base.widths.get(n, 0.0) for n, *_ in BANDS}
         self.fill_table()
         self.refresh_views(self.session.base)
+        self.record("reset")
 
     def refresh_views(self, meas):
         s = self.session
@@ -697,31 +1088,53 @@ def _default_ext(s):
     return ".glb" if s.scene.kind == "glb" else ".obj"
 
 
-LOG_PATH = os.path.join(os.environ.get("LOCALAPPDATA") or os.path.expanduser("~"), "BodyShapeEditor", "log.txt")
+def _install_crash_guard(win):
+    """Any error that escapes is logged and shown; the window stays open."""
+    import sys
+    state = {"showing": False}
+
+    def hook(et, ev, tb):
+        logs._excepthook(et, ev, tb)
+        if issubclass(et, KeyboardInterrupt):
+            return
+        if state["showing"]:
+            return
+        state["showing"] = True
+        try:
+            text = "".join(traceback.format_exception(et, ev, tb))
+            QtCore.QTimer.singleShot(0, lambda: (win.error("Something went wrong", ev, text),
+                                                 state.update(showing=False)))
+        except Exception:
+            state["showing"] = False
+    sys.excepthook = hook
 
 
-def log(text):
-    try:
-        os.makedirs(os.path.dirname(LOG_PATH), exist_ok=True)
-        with open(LOG_PATH, "a", encoding="utf-8") as f:
-            f.write(text.rstrip() + "\n")
-    except OSError:
-        pass
+def _crash_notice(win):
+    box = QtWidgets.QMessageBox(win)
+    box.setIcon(QtWidgets.QMessageBox.Warning)
+    box.setWindowTitle("The editor closed unexpectedly last time")
+    box.setText("The editor closed unexpectedly last time.")
+    box.setInformativeText("Your width changes were autosaved and will be offered when you open the model. "
+                           "If it happens again, use Log, then Save diagnostics, and send the zip.")
+    box.setDetailedText(logs.previous_crash or "")
+    box.exec()
 
 
 def run(path=None, screenshot=None):
     import sys
+    logs.setup()
+    logs.install_qt_handler()
     if os.environ.get("BODYEDIT_SOFTWARE_GL") or "--software-gl" in sys.argv:
+        logs.log.info("Using software OpenGL")
         QtCore.QCoreApplication.setAttribute(QtCore.Qt.AA_UseSoftwareOpenGL)
-
-    def hook(et, ev, tb):
-        log("".join(traceback.format_exception(et, ev, tb)))
-    sys.excepthook = hook
     app = QtWidgets.QApplication.instance() or QtWidgets.QApplication(sys.argv)
     dark_palette(app)
     w = Window()
     w.quiet = bool(screenshot)
+    _install_crash_guard(w)
     w.show()
+    if logs.previous_crash and not screenshot:
+        QtCore.QTimer.singleShot(300, lambda: _crash_notice(w))
     if screenshot:
         steps = []
 
@@ -735,11 +1148,21 @@ def run(path=None, screenshot=None):
                 note("window shown")
                 if path:
                     w.open_file(path)
+                    w.wait_jobs()
                     note("opened: " + (w.session.scene.summary() if w.session else "FAILED"))
                     if w.session:
                         w.preset.setCurrentText("VESPRA TUNED")
                         w.load_preset()
+                        # catch the progress overlay part way through
+                        t0 = time.time()
+                        while time.time() - t0 < 0.6:
+                            app.processEvents()
+                            time.sleep(0.01)
+                        w.grab().save(screenshot.replace(".png", "_progress.png"))
+                        note("progress overlay shown: %s" % w.overlay.isVisible())
+                        w.wait_jobs()
                         note("preset fitted: " + w.status.currentMessage())
+                w.log_dock.show()
                 for i in range(w.tabs.count()):
                     w.tabs.setCurrentIndex(i)
                     for _ in range(5):

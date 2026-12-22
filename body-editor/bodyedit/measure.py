@@ -231,8 +231,12 @@ def _leg_runs(row, cx):
     return out
 
 
-def measure(world, tris, frame: Frame, arm_w=None, arm_source="", geometric_arms=True, weld=None):
+def measure(world, tris, frame: Frame, arm_w=None, arm_source="", geometric_arms=True, weld=None,
+            progress=None):
     """Measure all 22 bands. world: (N,3). arm_w: optional per-vertex arm weight."""
+    from .progress import ensure
+    pr = ensure(progress)
+    pr(0.0, "Drawing the front silhouette")
     x, u, z = frame.split(world)
     top, bottom = float(u.max()), float(u.min())
     hgt = top - bottom
@@ -256,6 +260,7 @@ def measure(world, tris, frame: Frame, arm_w=None, arm_source="", geometric_arms
         cx = float(mid)
 
     m = Measurement(k, top, bottom, xmin, cx, full, full)
+    pr(0.35, "Finding the arms" if arm_w is None and geometric_arms else "Leaving the arms out")
     if arm_w is None and geometric_arms:
         arm_w, info = geometric_arm_weight(px, tris, full, cx, len(world), weld)
         m.armpit_row = info["armpit"]
@@ -268,7 +273,9 @@ def measure(world, tris, frame: Frame, arm_w=None, arm_source="", geometric_arms
     else:
         body = full
     m.body = body
+    pr(0.8, "Measuring the 22 bands")
     _measure_bands(m)
+    pr(1.0)
     return m
 
 
