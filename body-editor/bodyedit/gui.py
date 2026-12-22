@@ -1240,14 +1240,19 @@ class Window(QtWidgets.QMainWindow):
         def done(_):
             self.dirty = False
             self.last_export_dir = os.path.dirname(os.path.abspath(path))
-            self.status.showMessage(f"Saved {path}", 10000)
+            out = getattr(s, "last_export_path", path) or path
+            self.status.showMessage(f"Saved {out}", 10000)
             n_bones, where = s.skeleton_info()
             note = ""
             if n_bones and path.lower().endswith(".obj"):
                 note = "OBJ files hold no rig. Export FBX to keep the skeleton."
             elif n_bones and path.lower().endswith(".fbx"):
                 note = f"Has a skeleton ({n_bones} bones). For Mixamo, use Export Mixamo zip instead."
-            self._saved_banner("Export finished", path, note)
+            if os.path.dirname(os.path.abspath(out)) != self.last_export_dir:
+                n = len(os.listdir(os.path.dirname(out)))
+                note = (f"{n} files (model, materials, textures) are together in the folder "
+                        f"{os.path.basename(os.path.dirname(out))}. " + note).strip()
+            self._saved_banner("Export finished", out, note)
 
         self.run_job("Exporting", lambda pr: s.export(path, move_joints=move, progress=pr), done, notify=True)
 

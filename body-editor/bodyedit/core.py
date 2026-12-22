@@ -368,8 +368,39 @@ class Session:
         export starts from the original and edits are never applied twice."""
         pr = ensure(progress)
         with logs.step("export", file=path):
-            sc = self._export(path, move_joints, pr)
-            log.info("Wrote %s (%d bytes)", path, os.path.getsize(path) if os.path.exists(path) else -1)
+            if os.path.normcase(os.path.abspath(path)) == os.path.normcase(os.path.abspath(self.scene.path)):
+                raise V.UserError("That is the file you opened. Save under a new name so the original stays safe.")
+            folder = os.path.dirname(os.path.abspath(path))
+            if not os.path.isdir(folder):
+                raise V.UserError(f"The folder {folder} doesn't exist.")
+            # written into a folder of its own; if the export turns out to be a single file it
+            # moves up and the folder goes, so related files (textures, .mtl) never end up loose
+            stem, ext = os.path.splitext(os.path.basename(path))
+            work = os.path.join(folder, stem)
+            k = 2
+            while os.path.exists(work):
+                work = os.path.join(folder, f"{stem}_{k}")
+                k += 1
+            os.makedirs(work)
+            inner = os.path.join(work, os.path.basename(path))
+            try:
+                sc = self._export(inner, move_joints, pr)
+            except BaseException:
+                import shutil
+                shutil.rmtree(work, ignore_errors=True)
+                raise
+            for f in os.listdir(work):     # the in-between OBJ of a GLB -> FBX conversion
+                if f in (stem + "_mesh.obj", stem + "_mesh.mtl"):
+                    os.remove(os.path.join(work, f))
+            if os.listdir(work) == [os.path.basename(path)] and not os.path.exists(path):
+                os.replace(inner, path)
+                os.rmdir(work)
+                out = path
+            else:
+                out = inner
+                log.info("Export has %d files; they are together in %s", len(os.listdir(work)), work)
+            self.last_export_path = out
+            log.info("Wrote %s (%d bytes)", out, os.path.getsize(out) if os.path.exists(out) else -1)
             pr(1.0, "Saved")
             return sc
 

@@ -29,7 +29,7 @@ def selftest(report):
             s.autorig()
             fbx = os.path.join(tmp, "dummy_rig.fbx")
             s.export(fbx)
-            s2 = core.Session(fbx)
+            s2 = core.Session(s.last_export_path)
             res["fbx_bones"] = len(s2.scene.bones)
             res["fbx_hip"] = round(s2.base.widths[10], 1)
             s.export_mixamo_zip(os.path.join(tmp, "dummy.zip"))
@@ -80,6 +80,7 @@ def reshape_cli(a):
         s.export_mixamo_zip(out)
     else:
         s.export(out)
+        out = s.last_export_path
     print("saved", out)
     return 0
 

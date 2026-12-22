@@ -278,16 +278,35 @@ def _obj_tail(line):
 
 
 def _copy_mtl(src, dst, lines):
+    """Copy the .mtl files and the textures they name next to the new OBJ, keeping
+    relative paths, so the exported OBJ shows its textures wherever it is."""
     import shutil
     sd, dd = os.path.dirname(os.path.abspath(src)), os.path.dirname(os.path.abspath(dst))
     if sd == dd:
         return
     for ln in lines:
-        if ln.startswith("mtllib "):
-            name = ln[7:].strip()
-            s = os.path.join(sd, name)
-            if os.path.isfile(s) and not os.path.exists(os.path.join(dd, name)):
-                shutil.copy(s, os.path.join(dd, name))
+        if not ln.startswith("mtllib "):
+            continue
+        name = ln[7:].strip()
+        s = os.path.join(sd, name)
+        if not os.path.isfile(s):
+            continue
+        d = os.path.join(dd, name)
+        if not os.path.exists(d):
+            os.makedirs(os.path.dirname(d) or dd, exist_ok=True)
+            shutil.copy(s, d)
+        md = os.path.dirname(s)
+        for ml in open(s, encoding="utf-8", errors="replace").read().splitlines():
+            bits = ml.strip().split(None, 1)
+            if len(bits) == 2 and bits[0].lower().startswith(("map_", "bump", "disp", "norm")):
+                tex = bits[1].split()[-1]
+                if os.path.isabs(tex):
+                    continue
+                ts = os.path.join(md, tex)
+                td = os.path.join(os.path.dirname(d), tex)
+                if os.path.isfile(ts) and not os.path.exists(td):
+                    os.makedirs(os.path.dirname(td), exist_ok=True)
+                    shutil.copy(ts, td)
 
 
 # ======================================================================= FBX
