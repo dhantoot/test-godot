@@ -53,6 +53,14 @@ class Session:
             self.weld = M.weld_index(self.rest)
             log.info("Mesh: %d vertices (%d distinct positions), %d triangles", len(self.rest),
                      int(self.weld.max()) + 1 if len(self.weld) else 0, len(self.tris))
+            self.proxy = None
+            if len(self.tris) > M.PROXY_ABOVE:
+                pr.sub(0, 0.45)(0.9, "Making a lighter copy for measuring")
+                t1 = time.perf_counter()
+                self.proxy = M.Proxy(self.rest, self.tris)
+                log.info("Dense mesh: measuring and showing a lighter copy (%d vertices, %d triangles, "
+                         "grid %.4g) made in %.2f s; the reshape is still applied to every vertex",
+                         self.proxy.n, len(self.proxy.tris), self.proxy.cell, time.perf_counter() - t1)
             self.prepare(pr.sub(0.45, 1.0))
 
     def _log_scene(self):
@@ -86,14 +94,24 @@ class Session:
             pr(0.05, "Lowering the arms to an A-pose")
         mverts = self.measure_pose(self.rest, self.heads)
         mp = pr.sub(0.1, 0.9)
+        px = self.proxy
+        mtris, mweld = (px.tris, px.weld) if px else (self.tris, self.weld)
         if sc.has_skin:
             arm = sc.arm_weight()
-            self.base = M.measure(mverts, self.tris, self.frame, arm_w=arm, arm_source="rig", progress=mp)
+            self.base = M.measure(self._m(mverts), mtris, self.frame,
+                                  arm_w=px.reduce_scalar(arm) if px else arm, arm_source="rig", progress=mp)
+            self.measure_arm = self.base.arm_w
+            self.base.arm_w = arm
             self.arm_soft = arm
         else:
-            self.base = M.measure(mverts, self.tris, self.frame, weld=self.weld, progress=mp)
+            self.base = M.measure(self._m(mverts), mtris, self.frame, weld=mweld, progress=mp)
             pr(0.9, "Smoothing the arm boundary")
-            self.arm_soft = M.smooth_on_mesh(self.base.arm_w, self.tris, len(self.rest), iters=4, weld=self.weld)
+            self.measure_arm = self.base.arm_w
+            soft = M.smooth_on_mesh(self.base.arm_w, mtris, len(mweld), iters=4, weld=mweld)
+            if px:
+                self.base.arm_w = px.expand(self.base.arm_w)
+                soft = px.expand(soft)
+            self.arm_soft = soft
         b = self.base
         log.info("Measured in %.2f s: height %.4g units, %.4g px/unit, crotch %s%%, armpit rows %s, arms from %s",
                  time.perf_counter() - t0, b.height, b.k,
@@ -109,6 +127,7 @@ class Session:
             for r, _, side, _ in pose.arm_chains(sc, self.frame):
                 x, u, _ = self.frame.split(self.heads[r][None])
                 roots[side] = (float(x[0]), float(u[0]))
+        self._proxy_rest = None
         self.deformer = Deformer(self.rest, self.frame, self.base, self.arm_soft, roots, self.depth_strength,
                                  getattr(self, "keep_chest", True))
         self.factors = {n: 1.0 for n, *_ in BANDS if n != 22}
@@ -148,10 +167,19 @@ class Session:
         verts = self.current if verts is None else verts
         heads = self.current_heads if heads is None else heads
         mv = self.measure_pose(verts, heads)
-        self.current_meas = M.measure(mv, self.tris, self.frame, arm_w=self.base.arm_w
-                                      if self.base.arm_w is not None else None, geometric_arms=False,
-                                      progress=progress)
+        self.current_meas = M.measure(self._m(mv), self.proxy.tris if self.proxy else self.tris, self.frame,
+                                      arm_w=self.measure_arm, geometric_arms=False, progress=progress)
         return self.current_meas
+
+    def _m(self, verts):
+        """Vertices to measure: the lighter copy's for a dense mesh."""
+        return self.proxy.reduce(verts) if self.proxy else verts
+
+    def view_mesh(self, verts):
+        """(vertices, triangles) to draw: the lighter copy for a dense mesh."""
+        if self.proxy:
+            return self.proxy.reduce(verts), self.proxy.tris
+        return verts, self.tris
 
     def solve(self, targets, iterations=8, progress=None):
         """targets: {band: px}. Finds scale factors that hit the targets,
@@ -177,8 +205,19 @@ class Session:
         for it in range(iterations):
             step = pr.sub(it / (iterations + 1), (it + 1) / (iterations + 1), prefix=f"Pass {it + 1}")
             step(0, "Reshaping")
-            self.preview(f, st)
-            meas = self.remeasure(progress=step.sub(0.2, 1.0))
+            if self.proxy is not None and not self.posed:
+                # dense mesh: try the shape on the lighter copy only; the full mesh is done once at the end
+                self.deformer.depth_strength = self.depth_strength
+                self.deformer.keep_chest = getattr(self, "keep_chest", True)
+                if getattr(self, "_proxy_rest", None) is None:
+                    self._proxy_rest = self.proxy.reduce(self.rest)
+                    self._proxy_arm = self.proxy.reduce_scalar(self.arm_soft)
+                pv, _ = self.deformer.apply(f, st, pts=self._proxy_rest, pts_arm=self._proxy_arm)
+                meas = M.measure(pv, self.proxy.tris, self.frame, arm_w=self.measure_arm, geometric_arms=False,
+                                 progress=step.sub(0.2, 1.0))
+            else:
+                self.preview(f, st)
+                meas = self.remeasure(progress=step.sub(0.2, 1.0))
             done = True
             for n in f:
                 t = targets.get(n)

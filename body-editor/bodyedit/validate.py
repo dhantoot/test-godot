@@ -126,7 +126,11 @@ def check_measurement(session):
     if m.arm_source == "shape" and w.get(4, 0) > 0 and w.get(5, 0) > 0.92 * w[4]:
         warn.append("The bust row is almost as wide as the shoulders, so the arms may be touching the body "
                     "there and counted in it. Narrowing the bust would then squeeze the chest; check the "
-                    "silhouette (arms show darker).")
+                    "Front silhouette tab (arms show in red).")
+    if (m.arm_source == "shape" and w.get(6, 0) > 1.02 * w.get(5, 1e9) and w.get(7, 0) > 0
+            and w[6] > 1.2 * w[7]):
+        warn.append("The underbust row is wider than the bust, which usually means the arms are counted in it. "
+                    "Narrowing it would squeeze the chest; check the Front silhouette tab, where the arms show in red.")
     if w.get(4, 0) > 900 and not session.posed:
         warn.append("Arms look raised (T-pose), so the shoulder band runs along them. Auto-rig the model, or use "
                     "Mixamo's rig, and the arms are lowered to an A-pose for measuring.")

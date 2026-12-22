@@ -96,8 +96,9 @@ class Deformer:
         t4 = meas.y_pct.get(4, 18.5) / 100.0
         for side in (-1, 1):
             if seg4:
-                c0, c1 = seg4[0]
-                self.attach[side] = (float(meas.col_to_x(c0 if side < 0 else c1)), t4)
+                # outermost edges, also when the row is split into several pieces
+                edge = seg4[0][0] if side < 0 else seg4[-1][1]
+                self.attach[side] = (float(meas.col_to_x(edge)), t4)
             elif arm_roots and side in arm_roots:
                 xa, ua = arm_roots[side]
                 self.attach[side] = (xa, (meas.top - ua) * meas.k / REF_HEIGHT)

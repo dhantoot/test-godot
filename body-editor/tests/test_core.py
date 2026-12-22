@@ -172,3 +172,26 @@ def test_cancel_leaves_session_usable(tmp_path):
         pass
     m = s.solve({10: b[10] * 1.1})
     assert abs(m.widths[10] - b[10] * 1.1) <= 1.5
+
+
+def test_dense_mesh_uses_light_copy(tmp_path, monkeypatch):
+    from bodyedit import measure as M
+    src = _dummy(tmp_path)
+    full = core.Session(src)
+    monkeypatch.setattr(M, "PROXY_ABOVE", 1000)
+    monkeypatch.setattr(M, "PROXY_TARGET", max(500, len(full.rest) // 3))
+    s = core.Session(src)
+    assert s.proxy is not None and s.proxy.n < len(s.rest)
+    assert s.base.arm_w is None or len(s.base.arm_w) == len(s.rest)
+    # the copy measures close to the full mesh
+    for n in (5, 7, 10, 14):
+        assert abs(s.base.widths[n] - full.base.widths[n]) <= 4, n
+    b = s.base.widths
+    tg = {10: b[10] * 1.1, 7: b[7] * 0.92}
+    s.solve(tg)
+    out = str(tmp_path / "dense_out.obj")
+    s.export(out)
+    monkeypatch.setattr(M, "PROXY_ABOVE", 10 ** 9)
+    r = core.Session(out)
+    for n, t in tg.items():
+        assert abs(r.base.widths[n] - t) <= 4, (n, t, r.base.widths[n])

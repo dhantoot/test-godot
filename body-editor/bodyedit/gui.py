@@ -16,7 +16,7 @@ from .widgets import EmptyState, LogPanel, ProgressOverlay, Toast, Worker
 GREEN = QtGui.QColor(60, 220, 140)
 ORANGE = QtGui.QColor(240, 150, 60)
 BODY = QtGui.QColor(132, 146, 178)
-ARMS = QtGui.QColor(95, 104, 128)
+ARMS = QtGui.QColor(196, 104, 98)
 BG = QtGui.QColor(24, 28, 36)
 
 MODEL_OWN = "Model's own widths (undo the preset)"
@@ -95,6 +95,12 @@ def silhouette_image(meas, base=None):
         r = int(meas.crotch_pct / 100 * REF_HEIGHT)
         p.setPen(QtGui.QPen(ORANGE, 3))
         p.drawLine(int(meas.cx) - 260, r, int(meas.cx) + 260, r)
+    if meas.arm_source:
+        # what was taken as arms, so a wrong cut is easy to spot
+        p.setPen(QtGui.QPen(ARMS))
+        p.setFont(QtGui.QFont("Segoe UI", 24))
+        src = {"shape": "shape", "rig": "rig"}.get(meas.arm_source, meas.arm_source)
+        p.drawText(20, h - 60, f"Red: arms (found from the {src}), left out of rows 5-21")
     p.end()
     return out
 
@@ -256,19 +262,21 @@ class View3D(QtWidgets.QWidget):
             return
         gl = self.gl
         fr = session.frame
+        verts, faces = session.view_mesh(verts) if hasattr(session, "view_mesh") else (verts, session.tris)
+        faces = faces.astype(np.uint32)
         x, u, z = fr.split(verts)
         # display in X right, Y depth, Z up (pyqtgraph is Z-up)
         pts = np.stack([x, -z, u], 1).astype(np.float32)
         c = pts.mean(0)
         pts -= c
         if self.mesh is None:
-            self.mesh = gl.GLMeshItem(vertexes=pts, faces=session.tris.astype(np.uint32), smooth=True,
+            self.mesh = gl.GLMeshItem(vertexes=pts, faces=faces, smooth=True,
                                       shader=_studio_shader(), color=(0.66, 0.72, 0.86, 1.0), drawEdges=False)
             self.view.addItem(self.mesh)
             hgt = float(np.ptp(u))
             self.view.setCameraPosition(distance=hgt * 1.5, elevation=8, azimuth=-90)
         else:
-            self.mesh.setMeshData(vertexes=pts, faces=session.tris.astype(np.uint32))
+            self.mesh.setMeshData(vertexes=pts, faces=faces)
         for it in self.lines:
             self.view.removeItem(it)
         self.lines = []
