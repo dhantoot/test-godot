@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import os
+import re
 import time
 import traceback
 
@@ -11,7 +12,7 @@ from PySide6 import QtCore, QtGui, QtWidgets
 from . import __version__, logs
 from .bands import BANDS, PRESET_NAMES, PRESETS, REF_HEIGHT
 from .core import Session
-from .widgets import EmptyState, LogPanel, ProgressOverlay, Toast, Worker
+from .widgets import BannerArea, EmptyState, LogPanel, ProgressOverlay, Toast, Worker
 
 GREEN = QtGui.QColor(60, 220, 140)
 ORANGE = QtGui.QColor(240, 150, 60)
@@ -582,7 +583,16 @@ class Window(QtWidgets.QMainWindow):
         split.setStretchFactor(0, 3)
         split.setStretchFactor(1, 2)
         split.setSizes([880, 620])
-        self.setCentralWidget(split)
+        central = QtWidgets.QWidget()
+        cl = QtWidgets.QVBoxLayout(central)
+        cl.setContentsMargins(0, 0, 0, 0)
+        cl.setSpacing(0)
+        # finished or failed long jobs stay here until dismissed, for when you step away
+        self.banners = BannerArea()
+        cl.addWidget(self.banners)
+        cl.addWidget(split, 1)
+        self.setCentralWidget(central)
+        self.last_export_dir = None
         self.status = self.statusBar()
         self.sbar = QtWidgets.QProgressBar()
         self.sbar.setFixedWidth(180)
@@ -593,6 +603,7 @@ class Window(QtWidgets.QMainWindow):
 
         # diagnostics log, docked at the bottom
         self.log_panel = LogPanel(self.session_report)
+        self.log_panel.name_fn = lambda: model_stem(self.session.scene.path) if self.session else None
         self.log_dock = QtWidgets.QDockWidget("Diagnostics log", self)
         self.log_dock.setObjectName("log")
         self.log_dock.setWidget(self.log_panel)
@@ -646,7 +657,8 @@ class Window(QtWidgets.QMainWindow):
             "warnings": getattr(s, "warnings", []),
         }
 
-    def run_job(self, title, fn, on_done=None, cancellable=True, on_cancel=None, overlay=True, on_fail=None):
+    def run_job(self, title, fn, on_done=None, cancellable=True, on_cancel=None, overlay=True, on_fail=None,
+                notify=False):
         """Run fn(progress) on a worker thread. The window stays responsive;
         the overlay appears if the work takes longer than a moment."""
         if self.job is not None:
@@ -672,7 +684,13 @@ class Window(QtWidgets.QMainWindow):
             if t:
                 self.status.showMessage(f"{title}: {t}")
 
+        t_start = time.time()
+
         def end():
+            if notify:
+                self._job_took = time.time() - t_start
+                # flash the taskbar button when the window is in the background
+                QtWidgets.QApplication.alert(self, 0)
             self.show_timer.stop()
             self.overlay.finish()
             self.sbar.hide()
@@ -695,6 +713,9 @@ class Window(QtWidgets.QMainWindow):
             end()
             if on_fail:
                 on_fail()
+            if notify:
+                self.banners.add("error", f"{title} failed", f"{msg}  ·  {self._when()}",
+                                 [("Show log", self.log_dock.show)])
             if user:
                 self.notice(title, msg)
             else:
@@ -704,6 +725,8 @@ class Window(QtWidgets.QMainWindow):
         def stopped():
             end()
             self.status.showMessage(f"{title}: cancelled", 6000)
+            if notify:
+                self.banners.add("warn", f"{title}: cancelled", self._when())
             if on_cancel:
                 on_cancel()
             self._after_job()
@@ -715,6 +738,20 @@ class Window(QtWidgets.QMainWindow):
         logs.log.info("job started: %s", title)
         w.start()
         return True
+
+    def _when(self):
+        took = getattr(self, "_job_took", None)
+        t = time.strftime("%H:%M")
+        if took is None:
+            return f"at {t}"
+        m, sec = divmod(int(round(took)), 60)
+        return f"finished at {t}, took " + (f"{m} min {sec} s" if m else f"{sec} s")
+
+    def _saved_banner(self, title, path, extra=""):
+        folder = os.path.dirname(os.path.abspath(path))
+        detail = f"{os.path.basename(path)}  ·  {self._when()}\n{folder}" + (f"\n{extra}" if extra else "")
+        self.banners.add("ok", title, detail, [
+            ("Open folder", lambda: QtGui.QDesktopServices.openUrl(QtCore.QUrl.fromLocalFile(folder)))])
 
     def _show_overlay(self):
         if self.job is not None and self._job_overlay:
@@ -1040,8 +1077,9 @@ class Window(QtWidgets.QMainWindow):
         if not self.session:
             return
         s = self.session
-        base = os.path.splitext(s.scene.path)[0] + "_reshaped"
         rigged = s.scene.has_skin
+        kind = "rigged" if getattr(s, "rig", None) is not None or rigged else "reshaped"
+        base = os.path.splitext(export_name(s.scene.path, kind, "", self.last_export_dir))[0]
         filters = []
         if s.scene.kind == "fbx" or getattr(s, "rig", None) is not None:
             filters.append("FBX (*.fbx)")
@@ -1066,19 +1104,22 @@ class Window(QtWidgets.QMainWindow):
 
         def done(_):
             self.dirty = False
+            self.last_export_dir = os.path.dirname(os.path.abspath(path))
             self.status.showMessage(f"Saved {path}", 10000)
+            n_bones, where = s.skeleton_info()
             note = ""
-            if rigged and path.lower().endswith(".obj"):
-                note = "\n\nOBJ files hold no rig. Export FBX to keep the skeleton."
-            if not self.quiet:
-                QtWidgets.QMessageBox.information(self, "Exported", f"Saved {path}{note}")
+            if n_bones and path.lower().endswith(".obj"):
+                note = "OBJ files hold no rig. Export FBX to keep the skeleton."
+            elif n_bones and path.lower().endswith(".fbx"):
+                note = f"Has a skeleton ({n_bones} bones). For Mixamo, use Export Mixamo zip instead."
+            self._saved_banner("Export finished", path, note)
 
-        self.run_job("Exporting", lambda pr: s.export(path, move_joints=move, progress=pr), done)
+        self.run_job("Exporting", lambda pr: s.export(path, move_joints=move, progress=pr), done, notify=True)
 
     def export_zip(self):
         if not self.session:
             return
-        base = os.path.splitext(self.session.scene.path)[0] + "_mixamo.zip"
+        base = export_name(self.session.scene.path, "mixamo", ".zip", self.last_export_dir)
         path, _ = QtWidgets.QFileDialog.getSaveFileName(self, "Export Mixamo zip", base, "Zip (*.zip)")
         if not path:
             return
@@ -1088,16 +1129,14 @@ class Window(QtWidgets.QMainWindow):
 
         def done(_):
             self.dirty = False
+            self.last_export_dir = os.path.dirname(os.path.abspath(path))
             self.status.showMessage(f"Saved {path}", 10000)
-            extra = (f"\n\nThe model's skeleton ({n_bones} bones) was left out, so Mixamo's Auto-Rigger "
-                     "gets the mesh only." if n_bones else "")
-            self.toast.show_text(f"Mixamo zip saved: mesh only{', skeleton left out' if n_bones else ''}",
-                                 ms=4000)
-            if not self.quiet:
-                QtWidgets.QMessageBox.information(self, "Exported",
-                                                  f"Saved {path}\n\nUpload this zip on mixamo.com.{extra}")
+            extra = ("Mesh only, ready to upload on mixamo.com"
+                     + (f"; the skeleton ({n_bones} bones) was left out." if n_bones else "."))
+            self._saved_banner("Mixamo zip finished", path, extra)
 
-        self.run_job("Writing the Mixamo zip", lambda pr: s.export_mixamo_zip(path, progress=pr), done)
+        self.run_job("Writing the Mixamo zip", lambda pr: s.export_mixamo_zip(path, progress=pr), done,
+                     notify=True)
 
     def autorig(self):
         s = self.session
@@ -1105,18 +1144,20 @@ class Window(QtWidgets.QMainWindow):
             return
         keep = dict(self.targets)
 
-        def done(_):
+        def done(rig):
             self.after_load()
             self.targets = keep
             self.fill_table()
-            if not self.quiet:
-                QtWidgets.QMessageBox.information(
-                    self, "Auto-rig",
-                    "A basic Mixamo-named rig was added (27 joints, no fingers).\n"
-                    "Export as FBX to keep it. For animation-quality weights, Mixamo's own rig is still better.")
+            fi = getattr(rig, "finger_info", {}) or {}
+            modes = sorted({v.get("mode", "") for v in fi.values()} - {""})
+            fingers = ("fingers placed from Mixamo's standard hand" if modes == ["template"]
+                       else "fingers found in the mesh" if modes == ["detected"] else "fingers placed")
+            self.banners.add("ok", f"Auto-rig finished: {len(rig.names)} Mixamo bones",
+                             f"{fingers}  ·  {self._when()}\nNot saved yet: Export as FBX to keep the rig "
+                             "(the file name gets _rigged_ and the date).")
             self.fit()
 
-        self.run_job("Building a rig", lambda pr: s.autorig(progress=pr), done)
+        self.run_job("Building a rig", lambda pr: s.autorig(progress=pr), done, notify=True)
 
     # -------------------------------------------------------------- table
     def fill_table(self):
@@ -1298,6 +1339,30 @@ class Window(QtWidgets.QMainWindow):
         changed = meas is not s.base
         self.sil.set_image(silhouette_image(meas, s.base if changed else None))
         self.v3d.show_model(s, s.view_verts(), meas)
+
+
+_STAMP_RE = re.compile(r"_(reshaped|rigged|mixamo|diagnostics)_\d{4}-\d{2}-\d{2}_\d{4,6}(_\d+)?$")
+
+
+def model_stem(path):
+    """The model's own name, without an earlier export's suffix and date."""
+    stem = os.path.splitext(os.path.basename(path))[0]
+    stem = _STAMP_RE.sub("", stem)
+    stem = re.sub(r"[^\w.-]+", "_", stem).strip("_") or "model"
+    return stem
+
+
+def export_name(model_path, kind, ext, folder=None):
+    """<model>_<kind>_<YYYY-MM-DD_HHMM><ext>, e.g. hero_reshaped_2026-12-22_1930.glb.
+    A second export in the same minute gets _2, _3 and so on."""
+    folder = folder or os.path.dirname(os.path.abspath(model_path))
+    base = f"{model_stem(model_path)}_{kind}_{time.strftime('%Y-%m-%d_%H%M')}"
+    path = os.path.join(folder, base + ext)
+    k = 2
+    while os.path.exists(path):
+        path = os.path.join(folder, f"{base}_{k}{ext}")
+        k += 1
+    return path
 
 
 def _default_ext(s):

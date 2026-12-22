@@ -322,7 +322,8 @@ class LogPanel(QtWidgets.QWidget):
         QtGui.QDesktopServices.openUrl(QtCore.QUrl.fromLocalFile(logs.log_dir()))
 
     def save_diag(self):
-        name = time.strftime("BodyShapeEditor_diagnostics_%Y-%m-%d_%H%M.zip")
+        model = self.name_fn() if getattr(self, "name_fn", None) else None
+        name = f"{model or 'BodyShapeEditor'}_diagnostics_{time.strftime('%Y-%m-%d_%H%M')}.zip"
         path, _ = QtWidgets.QFileDialog.getSaveFileName(self, "Save diagnostics",
                                                         os.path.join(os.path.expanduser("~"), "Desktop", name),
                                                         "Zip (*.zip)")
@@ -426,3 +427,91 @@ class EmptyState(QtWidgets.QWidget):
         lay.addSpacing(10)
         lay.addWidget(steps)
         lay.addStretch(2)
+
+
+# ------------------------------------------------------------------ banners
+class Banner(QtWidgets.QFrame):
+    """One result that stays until it is closed: what finished (or failed),
+    when, and the file it wrote."""
+    closed = QtCore.Signal(object)
+
+    COLOURS = {"ok": ("#5cd69a", "✓"), "error": ("#f06a6a", "✕"), "warn": ("#f0b35a", "!"), "info": ("#7fb3ff", "i")}
+
+    def __init__(self, kind, title, detail="", actions=(), parent=None):
+        super().__init__(parent)
+        col, mark = self.COLOURS.get(kind, self.COLOURS["info"])
+        self.setObjectName("banner")
+        self.setStyleSheet(
+            f"#banner {{ background: rgba(30, 36, 48, 245); border: 1px solid {col}; border-left: 5px solid {col};"
+            " border-radius: 8px; }"
+            " QLabel { background: transparent; }"
+            " QPushButton { background: rgba(255,255,255,18); border: 1px solid rgba(255,255,255,40);"
+            " border-radius: 5px; padding: 3px 10px; color: #e8ecf4; }"
+            " QPushButton:hover { background: rgba(255,255,255,36); }"
+            " QToolButton { background: transparent; border: none; color: #9aa4b6; font-size: 15px; }"
+            " QToolButton:hover { color: #ffffff; }")
+        lay = QtWidgets.QHBoxLayout(self)
+        lay.setContentsMargins(12, 8, 8, 8)
+        lay.setSpacing(10)
+        icon = QtWidgets.QLabel(mark)
+        icon.setFixedSize(26, 26)
+        icon.setAlignment(QtCore.Qt.AlignCenter)
+        icon.setStyleSheet(f"background: {col}; color: #10141c; border-radius: 13px; font-weight: 700;")
+        lay.addWidget(icon, 0, QtCore.Qt.AlignTop)
+        text = QtWidgets.QVBoxLayout()
+        text.setSpacing(2)
+        t = QtWidgets.QLabel(title)
+        t.setStyleSheet("color: #f2f5fa; font-weight: 600; font-size: 13px;")
+        t.setWordWrap(True)
+        text.addWidget(t)
+        if detail:
+            d = QtWidgets.QLabel(detail)
+            d.setStyleSheet("color: #b8c0ce; font-size: 12px;")
+            d.setWordWrap(True)
+            d.setTextInteractionFlags(QtCore.Qt.TextSelectableByMouse)
+            text.addWidget(d)
+        lay.addLayout(text, 1)
+        for label, fn in actions:
+            b = QtWidgets.QPushButton(label)
+            b.clicked.connect(fn)
+            lay.addWidget(b, 0, QtCore.Qt.AlignVCenter)
+        x = QtWidgets.QToolButton()
+        x.setText("✕")
+        x.setToolTip("Dismiss")
+        x.clicked.connect(lambda: self.closed.emit(self))
+        lay.addWidget(x, 0, QtCore.Qt.AlignTop)
+
+
+class BannerArea(QtWidgets.QWidget):
+    """Results stacked above the views, newest first; each stays until closed."""
+
+    def __init__(self, parent=None, keep=4):
+        super().__init__(parent)
+        self.keep = keep
+        self.lay = QtWidgets.QVBoxLayout(self)
+        self.lay.setContentsMargins(8, 6, 8, 0)
+        self.lay.setSpacing(6)
+        self.items = []
+        self.setVisible(False)
+
+    def add(self, kind, title, detail="", actions=()):
+        b = Banner(kind, title, detail, actions, self)
+        b.closed.connect(self.remove)
+        self.lay.insertWidget(0, b)
+        self.items.insert(0, b)
+        while len(self.items) > self.keep:
+            self.remove(self.items[-1])
+        self.setVisible(True)
+        logs.log.info("Banner: %s%s", title, f" | {detail}" if detail else "")
+        return b
+
+    def remove(self, b):
+        if b in self.items:
+            self.items.remove(b)
+            self.lay.removeWidget(b)
+            b.deleteLater()
+        self.setVisible(bool(self.items))
+
+    def clear(self):
+        for b in list(self.items):
+            self.remove(b)
