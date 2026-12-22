@@ -39,6 +39,69 @@ class Rig:
         return orient(self.names, self.parents, self.joints if joints is None else joints, self.basis)
 
 
+def _mirror_share(x, u, z, cx, H, tol=0.003):
+    """Fraction of vertices that have a mirror image across the centre line."""
+    try:
+        from scipy.spatial import cKDTree
+    except Exception:          # pragma: no cover
+        return 0.0
+    P = np.stack([x - cx, u, z], 1)
+    step = max(1, len(P) // 20000)
+    Q = P[::step] * np.array([-1.0, 1.0, 1.0])
+    d, _ = cKDTree(P).query(Q, distance_upper_bound=tol * H)
+    return float(np.isfinite(d).mean())
+
+
+def _symmetrize_joints(J, x, u, z, cx, H, left_sign):
+    """On a left-right symmetric mesh the joints are symmetric too: average each left
+    joint with its mirrored right partner, so both hands and arms match exactly."""
+    share = _mirror_share(x, u, z, cx, H)
+    if share < 0.8:
+        from . import logs
+        logs.log.info("Auto-rig: the mesh isn't symmetric (%.0f %% mirrored), joints kept as found", 100 * share)
+        return
+    for n in list(J):
+        if not n.startswith("Left"):
+            continue
+        r = "Right" + n[4:]
+        if r not in J:
+            continue
+        pl, pr_ = J[n][1], J[r][1]
+        ml = np.array([pl[0] - cx, pl[1], pl[2]])
+        mr = np.array([-(pr_[0] - cx), pr_[1], pr_[2]])
+        avg = 0.5 * (ml + mr)
+        pl[:] = [cx + avg[0], avg[1], avg[2]]
+        pr_[:] = [cx - avg[0], avg[1], avg[2]]
+
+
+def _arm_pieces(sel, tris, weld, sname=""):
+    """The arm's own surface: the connected pieces of the arm vertices, without stray
+    vertices elsewhere (a hip or hair vertex taken for arm would make the arm reach it)."""
+    from .measure import mesh_components
+    if sel.sum() < 20 or len(tris) == 0:
+        return sel
+    wi = weld if weld is not None else np.arange(len(sel))
+    nw = int(wi.max()) + 1
+    wsel = np.zeros(nw, bool)
+    wsel[wi[sel]] = True
+    wt = wi[tris]
+    wt = wt[wsel[wt].all(1)]
+    if len(wt) == 0:
+        return sel
+    a = np.concatenate([wt[:, 0], wt[:, 1], wt[:, 2]])
+    b = np.concatenate([wt[:, 1], wt[:, 2], wt[:, 0]])
+    lab = mesh_components(nw, a, b)
+    sizes = np.bincount(lab[wsel], minlength=nw)
+    keep_lab = sizes >= max(20, 0.05 * sizes.max())
+    keep = wsel & keep_lab[lab]
+    out = sel & keep[wi]
+    dropped = int(sel.sum() - out.sum())
+    if dropped:
+        from . import logs
+        logs.log.info("%s arm: left out %d stray vertices that aren't connected to the arm", sname, dropped)
+    return out if out.sum() >= 20 else sel
+
+
 def _slab(mask_sel, t, t0, half):
     return mask_sel & (np.abs(t - t0) < half)
 
@@ -129,7 +192,7 @@ def build(session, progress=None) -> Rig:
     finger_info = {}
     for side in (-1, 1):
         sname = "Left" if side == left_sign else "Right"
-        sel_arm = (arm >= 0.5) & ((x - cx) * side > 0)
+        sel_arm = _arm_pieces((arm >= 0.5) & ((x - cx) * side > 0), session.tris, session.weld, sname)
         put(sname + "Shoulder", "Spine2", tn + 0.05, cx + side * 0.025 * H, tz(tn + 0.05))
         arm_pts = {}
         if sel_arm.sum() > 20:
@@ -210,6 +273,8 @@ def build(session, progress=None) -> Rig:
             fwd = 0.05 * H * facing
         put(sname + "ToeBase", sname + "Foot", 0.985, leg_x(0.985, side), ankle_z + 0.6 * fwd)
         put(sname + "Toe_End", sname + "ToeBase", 0.995, leg_x(0.99, side), ankle_z + 0.95 * fwd, leaf=True)
+
+    _symmetrize_joints(J, x, u, z, cx, H, left_sign)
 
     names = order
     index = {n: i for i, n in enumerate(names)}
@@ -308,6 +373,7 @@ def _weights(session, names, parents, joints, leaf, is_arm, cx, tc, t, x, pr, ha
         else:
             allow = (arm < 0.98) & (t < tc + 0.06)
         W[:, i] = np.where(allow, w, 0.0)
+    W = _keep_hair_on_spine(W, session, names, leaf, verts, joints)
     # arm vertices: keep them on arm bones; body vertices on body bones
     arm_cols = np.array(is_arm)
     W[:, arm_cols] *= np.clip(arm, 0, 1)[:, None] + 1e-6
@@ -327,6 +393,9 @@ def _weights(session, names, parents, joints, leaf, is_arm, cx, tc, t, x, pr, ha
     pr(0.85, "Matching the left and right weights")
     W = _mirror_average(W, names, verts, session.frame, cx, left_sign, H0)
     W = _keep_leg_sides(W, legs, vside, centre_line)
+    W = _crotch_blend(W, names, x, t, cx, tc, H0, session.tris, session.weld)
+    W = _keep_leg_sides(W, legs, vside, centre_line)
+    W = _keep_hair_on_spine(W, session, names, leaf, verts, joints)
     W = _top_k(W, 4)
     W /= np.maximum(W.sum(1, keepdims=True), 1e-12)
     order = np.argsort(-W, axis=1)[:, :4]
@@ -335,6 +404,55 @@ def _weights(session, names, parents, joints, leaf, is_arm, cx, tc, t, x, pr, ha
     wv = np.where(idx >= 0, wv, 0)
     wv /= np.maximum(wv.sum(1, keepdims=True), 1e-12)
     return idx, wv
+
+
+def _keep_hair_on_spine(W, session, names, leaf, verts, joints):
+    """Loose parts beside the body (long hair, straps) follow the spine and head only,
+    never a leg, shoulder or arm, which would drag them when those move."""
+    loose = getattr(session, "measure_loose", None)
+    if loose is None:
+        loose = getattr(session.base, "loose_w", None)
+    if loose is None or len(loose) != len(W):
+        return W
+    hairy = np.asarray(loose, float) > 0.5
+    if not hairy.any():
+        return W
+    ok_cols = np.array([nm in ("Hips", "Spine", "Spine1", "Spine2", "Neck", "Head") for nm in names])
+    W = W.copy()
+    W[np.ix_(hairy, ~ok_cols)] = 0.0
+    empty = hairy & (W.sum(1) <= 1e-9)
+    if empty.any():   # nothing left: the nearest spine or head joint takes it
+        chain = [i for i, nm in enumerate(names) if ok_cols[i] and not leaf[i]]
+        dd = np.linalg.norm(verts[empty][:, None] - joints[chain][None], axis=2)
+        W[np.nonzero(empty)[0], np.array(chain)[dd.argmin(1)]] = 1.0
+    return W / np.maximum(W.sum(1, keepdims=True), 1e-12)
+
+
+def _crotch_blend(W, names, x, t, cx, tc, H, tris, weld):
+    """At the cleft between the legs the two thighs' skin meets. Hand part of the thigh
+    weight there to the hips, fading out sideways and down the leg, so lifting one leg
+    stretches the cleft gently instead of tearing it (like Mixamo's rigs)."""
+    up = [i for i, nm in enumerate(names) if nm.endswith("UpLeg")]
+    if not up or "Hips" not in names:
+        return W
+    hips = names.index("Hips")
+    lat = np.abs(x - cx) / H
+    across = 1.0 - _smooth(0.004, 0.06, lat)                  # 1 at the centre line
+    along = _smooth(tc - 0.10, tc - 0.04, t) * (1.0 - _smooth(tc + 0.01, tc + 0.06, t))
+    share = 0.85 * across * along
+    if not (share > 0).any():
+        return W
+    W = W.copy()
+    moved = W[:, up].sum(1) * share
+    W[:, up] *= (1.0 - share)[:, None]
+    W[:, hips] += moved
+    W = _smooth_weights(W, tris, iters=3, weld=weld)
+    return W / np.maximum(W.sum(1, keepdims=True), 1e-12)
+
+
+def _smooth(a, b, v):
+    s = np.clip((v - a) / max(b - a, 1e-12), 0, 1)
+    return s * s * (3 - 2 * s)
 
 
 def _leg_columns(names):

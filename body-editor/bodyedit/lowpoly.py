@@ -192,9 +192,36 @@ def _simplify_in_child(pts, f, reduction, pr):
             proc.kill()
 
 
+def _collapse_tiny(v, f, size, limit=5e-4):
+    """Merge the corners of triangles far smaller than the rest (all edges under
+    `limit` of the model's size) into one point; the triangle then disappears without
+    leaving a hole, and its neighbours close over it."""
+    if len(f) == 0:
+        return v, f
+    e = np.stack([np.linalg.norm(v[f[:, 1]] - v[f[:, 0]], axis=1),
+                  np.linalg.norm(v[f[:, 2]] - v[f[:, 1]], axis=1),
+                  np.linalg.norm(v[f[:, 0]] - v[f[:, 2]], axis=1)], 1)
+    tiny = e.max(1) < limit * size
+    if not tiny.any():
+        return v, f
+    from .measure import mesh_components
+    t = f[tiny]
+    a = np.concatenate([t[:, 0], t[:, 1]])
+    b = np.concatenate([t[:, 1], t[:, 2]])
+    lab = mesh_components(len(v), a, b)
+    v = v.copy()
+    cnt = np.bincount(lab, minlength=len(v)).astype(float)
+    for k in range(3):
+        v[:, k] = (np.bincount(lab, weights=v[:, k], minlength=len(v)) / np.maximum(cnt, 1))[lab]
+    log.info("Merged %d tiny triangles into points", int(tiny.sum()))
+    return v, lab[f]
+
+
 def clean(v, f):
-    """Drop triangles that are degenerate (repeated corners) or so thin they have no area,
-    and vertices nothing uses any more."""
+    """Merge tiny triangles away, drop triangles that are degenerate (repeated corners) or
+    so thin they have no area, and vertices nothing uses any more."""
+    size0 = float(np.ptp(v, axis=0).max()) if len(v) else 1.0
+    v, f = _collapse_tiny(v, f, size0 or 1.0)
     f = f[(f[:, 0] != f[:, 1]) & (f[:, 1] != f[:, 2]) & (f[:, 0] != f[:, 2])]
     if len(f) == 0:
         return v, f
