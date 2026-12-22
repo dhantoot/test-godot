@@ -11,7 +11,7 @@ from . import measure as M
 from . import validate as V
 from . import pose
 from . import scene as S
-from .bands import BANDS
+from .bands import REF_HEIGHT, BANDS
 from .deform import Deformer
 from .progress import ensure
 
@@ -58,9 +58,14 @@ class Session:
                 pr.sub(0, 0.45)(0.9, "Making a lighter copy for measuring")
                 t1 = time.perf_counter()
                 self.proxy = M.Proxy(self.rest, self.tris)
-                log.info("Dense mesh: measuring and showing a lighter copy (%d vertices, %d triangles, "
-                         "grid %.4g) made in %.2f s; the reshape is still applied to every vertex",
-                         self.proxy.n, len(self.proxy.tris), self.proxy.cell, time.perf_counter() - t1)
+                if self.proxy.n > 0.8 * len(self.rest):
+                    log.info("The lighter copy saves little here (%d of %d vertices); using the full mesh",
+                             self.proxy.n, len(self.rest))
+                    self.proxy = None
+                if self.proxy is not None:
+                    log.info("Dense mesh: measuring and showing a lighter copy (%d vertices, %d triangles, "
+                             "grid %.4g) made in %.2f s; the reshape is still applied to every vertex",
+                             self.proxy.n, len(self.proxy.tris), self.proxy.cell, time.perf_counter() - t1)
             self.prepare(pr.sub(0.45, 1.0))
 
     def _log_scene(self):
@@ -128,14 +133,39 @@ class Session:
                 x, u, _ = self.frame.split(self.heads[r][None])
                 roots[side] = (float(x[0]), float(u[0]))
         self._proxy_rest = None
+        leg_side = self._leg_sides()
         self.deformer = Deformer(self.rest, self.frame, self.base, self.arm_soft, roots, self.depth_strength,
-                                 getattr(self, "keep_chest", True))
+                                 getattr(self, "keep_chest", True), leg_side=leg_side)
         self.factors = {n: 1.0 for n, *_ in BANDS if n != 22}
         self.stance_px = 0.0
         self.current = self.rest
         self.current_heads = self.heads
         self.current_meas = self.base
         pr(1.0)
+
+    def _leg_sides(self):
+        """Left or right leg for each vertex below the crotch, along the surface."""
+        b = self.base
+        if not b.crotch_pct:
+            return None
+        try:
+            from .deform import leg_sides
+            px = self.proxy
+            verts = px.reduce(self.rest) if px else self.rest
+            tris = px.tris if px else self.tris
+            x, u, _ = self.frame.split(verts)
+            t = (b.top - u) * b.k / REF_HEIGHT
+            # body only: hands by the thighs are arms and move with the arms
+            arm = px.reduce_scalar(self.arm_soft) if px else self.arm_soft
+            if arm is not None:
+                tris = tris[(arm[tris] < 0.5).all(1)]
+            side = leg_sides(x, t, tris, float(b.col_to_x(b.cx)), b.crotch_pct / 100.0, b.height)
+            if px:
+                side = px.expand(side)
+            return side
+        except Exception as e:   # never block loading for this
+            log.warning("Couldn't sort the legs along the surface: %s", logs.text_of(e))
+            return None
 
     def measure_pose(self, verts, heads):
         if self.posed:

@@ -54,7 +54,7 @@ def smoothstep(a, b, x):
 
 class Deformer:
     def __init__(self, rest_world, frame: Frame, meas: Measurement, arm_w, arm_roots=None,
-                 depth_strength=0.5, keep_chest=True):
+                 depth_strength=0.5, keep_chest=True, leg_side=None):
         """arm_roots: {side(-1/+1): (x_attach, u_attach)} in frame coordinates,
         e.g. from the shoulder joints of a rig. Without it the attach points
         come from the measurement."""
@@ -70,6 +70,10 @@ class Deformer:
         self.cx = float(meas.col_to_x(meas.cx))
         self.t = (meas.top - u) * meas.k / REF_HEIGHT
         self.side_w = smoothstep(-0.01 * meas.height, 0.01 * meas.height, x - self.cx)
+        if leg_side is not None:
+            # below the crotch each vertex follows the leg it belongs to
+            ls = np.asarray(leg_side, float)
+            self.side_w = np.where(np.isnan(ls), self.side_w, ls)
         # leg centre lines (world X) by row
         lc = meas.leg_centre
         self.lc_rows = np.arange(len(lc)) / REF_HEIGHT
@@ -178,3 +182,38 @@ class Deformer:
         jac[:, fr.depth, fr.depth] = jd
         jac[:, fr.up, fr.up] = 1
         return new, jac
+
+
+def leg_sides(x, t, tris, cx, crotch_t, height, iters=400):
+    """Which leg each vertex below the crotch belongs to (0 left, 1 right),
+    following the surface rather than the centre line, so thighs or feet
+    that touch don't get torn between the two legs. NaN above the crotch."""
+    n = len(x)
+    side = np.full(n, np.nan)
+    if crotch_t is None or n == 0 or len(tris) == 0:
+        return side
+    below = t >= crotch_t
+    far = np.abs(x - cx) > 0.04 * height
+    side[below & far & (x < cx)] = 0.0
+    side[below & far & (x > cx)] = 1.0
+    e = np.concatenate([tris[:, [0, 1]], tris[:, [1, 2]], tris[:, [2, 0]]])
+    e = e[below[e[:, 0]] & below[e[:, 1]]]
+    if len(e) == 0:
+        return side
+    a = np.concatenate([e[:, 0], e[:, 1]])
+    b = np.concatenate([e[:, 1], e[:, 0]])
+    for _ in range(iters):
+        todo = np.isnan(side[a]) & ~np.isnan(side[b])
+        if not todo.any():
+            break
+        # a vertex reached from both legs in the same step goes by its side of the centre line
+        votes = np.zeros(n)
+        cnt = np.zeros(n)
+        np.add.at(votes, a[todo], side[b[todo]])
+        np.add.at(cnt, a[todo], 1.0)
+        got = cnt > 0
+        v = votes[got] / cnt[got]
+        side[got] = np.where(v > 0.5, 1.0, np.where(v < 0.5, 0.0, (x[got] > cx).astype(float)))
+    rest = below & np.isnan(side)
+    side[rest] = (x[rest] > cx).astype(float)
+    return side

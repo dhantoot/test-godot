@@ -176,7 +176,24 @@ def test_cancel_leaves_session_usable(tmp_path):
 
 def test_dense_mesh_uses_light_copy(tmp_path, monkeypatch):
     from bodyedit import measure as M
-    src = _dummy(tmp_path)
+    from bodyedit.testmodel import humanoid
+    # a denser dummy: split each triangle into 16
+    v, f = humanoid()
+    v, f = np.asarray(v, float), np.asarray(f, np.int64)
+    for _ in range(2):
+        e = np.sort(np.concatenate([f[:, [0, 1]], f[:, [1, 2]], f[:, [2, 0]]]), 1)
+        u, inv = np.unique(e, axis=0, return_inverse=True)
+        inv = inv.ravel()
+        mid = len(v) + np.arange(len(u))
+        v = np.concatenate([v, (v[u[:, 0]] + v[u[:, 1]]) / 2])
+        n = len(f)
+        a, b, c = mid[inv[:n]], mid[inv[n:2 * n]], mid[inv[2 * n:]]
+        f = np.concatenate([np.stack([f[:, 0], a, c], 1), np.stack([a, f[:, 1], b], 1),
+                            np.stack([c, b, f[:, 2]], 1), np.stack([a, b, c], 1)])
+    src = str(tmp_path / "dense.obj")
+    with open(src, "w") as fh:
+        fh.writelines(f"v {p[0]:.6f} {p[1]:.6f} {p[2]:.6f}\n" for p in v)
+        fh.writelines(f"f {t[0] + 1} {t[1] + 1} {t[2] + 1}\n" for t in f)
     full = core.Session(src)
     monkeypatch.setattr(M, "PROXY_ABOVE", 1000)
     monkeypatch.setattr(M, "PROXY_TARGET", max(500, len(full.rest) // 3))
@@ -195,3 +212,27 @@ def test_dense_mesh_uses_light_copy(tmp_path, monkeypatch):
     r = core.Session(out)
     for n, t in tg.items():
         assert abs(r.base.widths[n] - t) <= 4, (n, t, r.base.widths[n])
+
+
+def test_touching_legs_stay_whole():
+    """Two separate bars that touch at the centre line: each keeps its side."""
+    from bodyedit.deform import leg_sides
+    from bodyedit.measure import Proxy
+    # two vertical strips of quads, left one at x in [-1, 0], right one at x in [0, 1]
+    verts, tris = [], []
+    for x0 in (-1.0, 0.002):
+        base = len(verts)
+        for j in range(11):
+            for i in range(3):
+                verts.append((x0 + i * 0.5, -j * 0.1, 0.0))
+        for j in range(10):
+            for i in range(2):
+                a = base + j * 3 + i
+                tris += [(a, a + 1, a + 4), (a, a + 4, a + 3)]
+    verts, tris = np.array(verts), np.array(tris)
+    t = -verts[:, 1]
+    side = leg_sides(verts[:, 0], t, tris, 0.0, 0.0, 10.0)
+    assert (side[:33] == 0).all() and (side[33:] == 1).all()
+    # the light copy never merges the two strips, though they touch at x = 0
+    p = Proxy(verts, tris, target=10)
+    assert not np.intersect1d(p.idx[:33], p.idx[33:]).size

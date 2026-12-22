@@ -405,6 +405,19 @@ def geometric_arm_weight(px, tris, full, cx, n_vert, weld=None, zpx=None):
                 break
             continue
         torso_iv[r] = inside[0]
+    # the run through the centre turns into a sliver just above the crotch
+    # (thighs that touch): everything beside it would look like arm, so the
+    # torso ends where the run gets much narrower than at the waist
+    wd = torso_iv[:, 1] - torso_iv[:, 0]
+    ref = wd[int(0.30 * REF_HEIGHT):int(0.40 * REF_HEIGHT)]
+    ref = ref[~np.isnan(ref)]
+    if len(ref):
+        w_ref = float(np.median(ref))
+        for r in range(int(0.40 * REF_HEIGHT), min(crotch_row, int(0.80 * REF_HEIGHT))):
+            if not np.isnan(wd[r]) and wd[r] < 0.6 * w_ref:
+                crotch_row = r
+                torso_iv[r:] = np.nan
+                break
     armpit = [None, None]
     xa = [None, None]
     tpose = [False, False]
@@ -458,7 +471,7 @@ def geometric_arm_weight(px, tris, full, cx, n_vert, weld=None, zpx=None):
     # arms that touch the torso in the front view but are apart in 3D
     sl, sl_info = None, {"armpit": (None, None), "xa": (None, None)}
     if zpx is not None and not all(tpose):
-        sl, sl_info = slice_arm_weight(px, zpx, tris, cx, int(0.17 * REF_HEIGHT), min(crotch_row, rows) - 2)
+        sl, sl_info = slice_arm_weight(px, zpx, tris, cx, int(0.17 * REF_HEIGHT), min(int(0.68 * REF_HEIGHT), rows) - 2)
     arm = np.zeros(n_vert)
     for s, sel_side in ((0, left), (1, ~left)):
         ap, xs = armpit[s], xa[s]
@@ -496,10 +509,42 @@ def geometric_arm_weight(px, tris, full, cx, n_vert, weld=None, zpx=None):
             low = (ri >= crotch_row) & (ri < int(0.68 * REF_HEIGHT))
             arm += (sel_side & low & _outside_legs(full, ri, col, cx, s, crotch_row))
     arm = np.clip(arm, 0, 1)
+    arm = _whole_arm_pieces(arm, tris, ri, left, armpit, tpose, n_vert, weld)
     arm = smooth_on_mesh(arm, tris, n_vert, iters=2, weld=weld)
     arm = (arm > 0.5).astype(float)
     return arm, {"armpit": tuple(armpit), "xa": tuple(xa), "crotch_row": crotch_row, "tpose": tuple(tpose),
                  "slice_armpit": tuple(sl_info["armpit"])}
+
+
+def _whole_arm_pieces(arm, tris, ri, left, armpit, tpose, n_vert, weld=None):
+    """Below the armpit an arm is usually its own piece of surface. Where
+    most of such a piece is already taken as arm, take all of it, so a thumb
+    resting on the thigh or the far side of a wrist goes with its hand
+    instead of being torn from it."""
+    if len(tris) == 0:
+        return arm
+    out = arm.copy()
+    for s, sel_side in ((0, left), (1, ~left)):
+        if armpit[s] is None or tpose[s]:
+            continue
+        below = sel_side & (ri >= armpit[s] + int(0.01 * REF_HEIGHT))
+        e = np.concatenate([tris[:, [0, 1]], tris[:, [1, 2]], tris[:, [2, 0]]])
+        e = e[below[e[:, 0]] & below[e[:, 1]]]
+        lab0 = None
+        if weld is not None:
+            w = np.asarray(weld)
+            first = np.full(int(w.max()) + 1, n_vert, np.int64)
+            np.minimum.at(first, w, np.arange(n_vert))
+            lab0 = np.minimum(np.arange(n_vert), first[w])
+        lab = mesh_components(n_vert, e[:, 0], e[:, 1], lab0) if len(e) else np.arange(n_vert)
+        ids = lab[below]
+        tot = np.bincount(ids, minlength=n_vert)
+        armc = np.bincount(ids, weights=(arm[below] > 0.5).astype(float), minlength=n_vert)
+        # a piece that is mostly arm, and not the torso itself
+        good = (armc > 0.6 * tot) & (tot > 0)
+        take = below & good[lab]
+        out[take] = 1.0
+    return out
 
 
 def _side_gap(row, iv, side):
@@ -523,17 +568,14 @@ def _outside_legs(full, ri, col, cx, side, crotch_row):
     leg_iv = {}
     for r in np.unique(ri[(ri >= crotch_row) & (ri < rows)]):
         rr = runs(full[r])
-        if side == 0:
-            cand = rr[rr[:, 0] <= cx]
-            if len(cand):
-                leg_iv[r] = cand[-1]
-        else:
-            cand = rr[rr[:, 1] >= cx]
-            if len(cand):
-                leg_iv[r] = cand[0]
+        # the leg is the widest run on this side of the centre (not a sliver at the crotch, not a hand)
+        cand = rr[rr[:, 0] <= cx] if side == 0 else rr[rr[:, 1] >= cx]
+        if len(cand):
+            leg_iv[r] = cand[np.argmax(cand[:, 1] - cand[:, 0])]
     for r, (a, b) in leg_iv.items():
         sel = ri == r
-        res[sel] = (col[sel] < a - 0.5) | (col[sel] > b + 0.5)
+        # a hand hangs on the outer side of its leg, never between the legs
+        res[sel] = (col[sel] < a - 0.5) if side == 0 else (col[sel] > b + 0.5)
     return res
 
 
@@ -615,6 +657,7 @@ def slice_arm_weight(px, zpx, tris, cx, r_lo, r_hi, step=6, cell=4.0):
     vsel = np.nonzero((rows >= r_lo - step) & (rows <= r_hi + step))[0]
     vrow = rows[vsel]
     track = [None, None]       # last accepted column range per side
+    tw_ref = None              # torso loop width higher up
     last_row = [None, None]
     armpit = [None, None]
     xa = [None, None]
@@ -648,16 +691,36 @@ def slice_arm_weight(px, zpx, tris, cx, r_lo, r_hi, step=6, cell=4.0):
             a[2] += 1
         ccx = cx / cell
         spans = [i for i, (a, b, s) in info.items() if a <= ccx <= b]
-        if not spans:
-            continue
-        torso = max(spans, key=lambda i: info[i][2])
-        ta, tb = info[torso][0], info[torso][1]
+        body_ids = set(spans)
+        sliver = False
+        if spans:
+            torso = max(spans, key=lambda i: info[i][2])
+            tw = info[torso][1] - info[torso][0]
+            # just above the crotch the loop through the centre can be a sliver between the thighs
+            sliver = tw_ref is not None and tw < 0.6 * tw_ref
+            if 0.30 * REF_HEIGHT <= r < 0.45 * REF_HEIGHT and not sliver:
+                tw_ref = tw if tw_ref is None else max(tw_ref, tw)
+        if spans and not sliver:
+            ta, tb = info[torso][0], info[torso][1]
+        else:
+            # below the crotch: the body is the biggest loop on each side (the thighs)
+            if track[0] is None and track[1] is None:
+                continue
+            for s_ in (0, 1):
+                side_ids = [i for i, (a, b, c_) in info.items()
+                            if i not in spans and ((a + b) / 2 < ccx) == (s_ == 0)]
+                if side_ids:
+                    body_ids.add(max(side_ids, key=lambda i: info[i][2]))
+            if not body_ids:
+                continue
+            ta = min(info[i][0] for i in body_ids)
+            tb = max(info[i][1] for i in body_ids)
         arm_ids = set()
         sides_found = [False, False]
         for s in (0, 1):
             cands = []
             for i, (a, b, cnt) in info.items():
-                if i == torso or cnt < 6:
+                if i in body_ids or cnt < 6:
                     continue
                 if (s == 0 and b < ccx) or (s == 1 and a > ccx):
                     cands.append(i)
@@ -725,6 +788,47 @@ PROXY_ABOVE = 600_000      # triangles: measure denser meshes on a lighter copy
 PROXY_TARGET = 300_000     # about this many vertices in the copy
 
 
+def mesh_components(n, a, b, lab=None):
+    """Connected components of a graph with n vertices and edges (a, b).
+    Returns, per vertex, the smallest vertex index in its component."""
+    lab = np.arange(n, dtype=np.int64) if lab is None else lab.copy()
+    for _ in range(500):
+        lab = lab[lab]
+        m = np.minimum(lab[a], lab[b])
+        new = lab.copy()
+        np.minimum.at(new, a, m)
+        np.minimum.at(new, b, m)
+        new = np.minimum(new, new[new])
+        if np.array_equal(new, lab):
+            break
+        lab = new
+    while True:
+        nl = lab[lab]
+        if np.array_equal(nl, lab):
+            break
+        lab = nl
+    return lab
+
+
+def _split_by_surface(cell, tris, verts, weld=None):
+    """Split each grid cell into the pieces of surface that are joined inside
+    it. Two thighs, or a hand and a hip, that touch can share a cell, and
+    merging them would glue them together once the reshape moves them
+    apart. Returns a group id per vertex, numbered from 0."""
+    n = len(cell)
+    lab = np.arange(n, dtype=np.int64)
+    # vertices at the same position (UV seams) belong together
+    w = weld_index(verts) if weld is None else weld
+    first = np.full(int(w.max()) + 1 if n else 0, n, np.int64)
+    np.minimum.at(first, w, np.arange(n))
+    lab = np.minimum(lab, first[w])
+    e = np.concatenate([tris[:, [0, 1]], tris[:, [1, 2]], tris[:, [2, 0]]])
+    e = e[cell[e[:, 0]] == cell[e[:, 1]]]
+    lab = mesh_components(n, e[:, 0], e[:, 1], lab)
+    _, idx = np.unique(lab, return_inverse=True)
+    return idx.ravel()
+
+
 class Proxy:
     """A lighter copy of a dense mesh for measuring and display.
 
@@ -733,18 +837,27 @@ class Proxy:
     maps to its copy with reduce(). The reshape itself is still worked out
     and saved on every original vertex."""
 
-    def __init__(self, verts, tris, target=PROXY_TARGET):
+    def __init__(self, verts, tris, target=None):
+        target = PROXY_TARGET if target is None else target
         lo = verts.min(0)
         span = float(np.ptp(verts, 0).max()) or 1.0
+        weld = weld_index(verts)
         n = 900
-        for _ in range(4):
-            cell = span / n
-            q = np.floor((verts - lo) / cell).astype(np.int64)
-            key = (q[:, 0] * (n + 2) + q[:, 1]) * (n + 2) + q[:, 2]
-            uniq, idx = np.unique(key, return_inverse=True)
-            if len(uniq) <= target * 1.15 or n < 100:
+        # pick the grid from the cell count first (cheap), then split cells into surface pieces
+        for attempt in range(3):
+            for _ in range(8):
+                cell = span / n
+                q = np.floor((verts - lo) / cell).astype(np.int64)
+                key = (q[:, 0] * (n + 2) + q[:, 1]) * (n + 2) + q[:, 2]
+                uniq, idx = np.unique(key, return_inverse=True)
+                if len(uniq) <= target * 1.05 or n <= 30:
+                    break
+                n = max(30, int(n * min(np.sqrt(target / len(uniq)), 0.8) * 0.97))
+            idx = _split_by_surface(idx.ravel(), tris, verts, weld)
+            n_groups = int(idx.max()) + 1 if len(idx) else 0
+            if n_groups <= target * 1.4 or n <= 30:
                 break
-            n = max(100, int(n * np.sqrt(target / len(uniq)) * 0.97))
+            n = max(30, int(n * min(np.sqrt(target / n_groups), 0.9)))
         self.idx = idx.astype(np.int64)
         self.count = np.bincount(self.idx).astype(np.float64)
         self.n = len(self.count)
