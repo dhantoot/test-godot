@@ -42,7 +42,9 @@ jobs:
           "EXE_NAME=$name.exe" | Out-File -FilePath $env:GITHUB_ENV -Append
           pyinstaller --noconfirm --onefile --windowed --name $name `
             --collect-submodules OpenGL --collect-submodules pyqtgraph.opengl `
-            --exclude-module tkinter --exclude-module matplotlib --exclude-module scipy `
+            --exclude-module tkinter --exclude-module matplotlib `
+            --hidden-import fast_simplification --hidden-import xatlas --hidden-import scipy.spatial `
+            --collect-binaries fast_simplification --collect-binaries xatlas `
             --add-binary "$soft;PySide6" `
             main.py
           Get-ChildItem dist

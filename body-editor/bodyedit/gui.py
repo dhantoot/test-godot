@@ -9,7 +9,7 @@ import traceback
 import numpy as np
 from PySide6 import QtCore, QtGui, QtWidgets
 
-from . import __version__, logs
+from . import __version__, logs, settings
 from .bands import BANDS, PRESET_NAMES, PRESETS, REF_HEIGHT
 from .core import Session
 from .widgets import BannerArea, EmptyState, LogPanel, ProgressOverlay, Toast, Worker
@@ -418,6 +418,7 @@ class Window(QtWidgets.QMainWindow):
         self.act_open = tb.addAction("Open…", self.open_file)
         self.act_export = tb.addAction("Export…", self.export_file)
         self.act_zip = tb.addAction("Export Mixamo zip…", self.export_zip)
+        self.act_compress = tb.addAction("Compress…", self.compress)
         tb.addSeparator()
         self.act_undo = tb.addAction("Undo", self.undo)
         self.act_undo.setShortcut(QtGui.QKeySequence.Undo)
@@ -427,6 +428,9 @@ class Window(QtWidgets.QMainWindow):
         self.act_redo.setEnabled(False)
         tb.addSeparator()
         self.act_rig = tb.addAction("Auto-rig", self.autorig)
+        tb.addSeparator()
+        self.act_settings = tb.addAction("Settings…", self.open_settings)
+        self.act_settings.setToolTip("Defaults kept between runs, like the Compress target")
         tb.addSeparator()
         tb.addWidget(QtWidgets.QLabel(" Up axis "))
         self.up_box = QtWidgets.QComboBox()
@@ -633,8 +637,8 @@ class Window(QtWidgets.QMainWindow):
 
     # ------------------------------------------------------------ helpers
     def set_enabled(self, on):
-        for w in (self.act_export, self.act_zip, self.act_rig, self.fit_btn, self.table, self.preset,
-                  self.depth, self.reset_btn):
+        for w in (self.act_export, self.act_zip, self.act_compress, self.act_rig, self.fit_btn, self.table,
+                  self.preset, self.depth, self.reset_btn):
             w.setEnabled(on)
 
     def resizeEvent(self, e):
@@ -952,7 +956,7 @@ class Window(QtWidgets.QMainWindow):
         busy = self.job is not None
         if s is None:
             why = "Open a model first"
-            for a in (self.act_export, self.act_zip, self.act_rig):
+            for a in (self.act_export, self.act_zip, self.act_rig, self.act_compress):
                 a.setToolTip(why)
             for wdg in (self.fit_btn, self.preset, self.reset_btn, self.table, self.depth):
                 wdg.setToolTip(why)
@@ -964,6 +968,16 @@ class Window(QtWidgets.QMainWindow):
         self.reset_btn.setToolTip("Back to the model's own widths")
         self.act_export.setToolTip("Save the reshaped model" if not busy else "Wait for the current work")
         self.act_zip.setToolTip("A zip to upload on mixamo.com (reshape before rigging)")
+        rigged = s.scene.has_skin or getattr(s, "rig", None) is not None
+        self.act_compress.setEnabled(not rigged and not busy)
+        if rigged:
+            self.act_compress.setToolTip("Compress works on a model without a skeleton: simplifying would break "
+                                         "its skin weights. Compress the Tripo model first, then rig it.")
+        else:
+            tris = len(s.tris)
+            self.act_compress.setToolTip(f"Make a light copy (about {settings.get('compress_triangles'):,} triangles, "
+                                         f"texture baked; change it in Settings) of this "
+                                         f"{tris:,}-triangle model and open it. The original file stays as it is.")
         if s.scene.has_skin:
             self.act_rig.setEnabled(False)
             self.act_rig.setToolTip("This model already has a rig"
@@ -1137,6 +1151,97 @@ class Window(QtWidgets.QMainWindow):
 
         self.run_job("Writing the Mixamo zip", lambda pr: s.export_mixamo_zip(path, progress=pr), done,
                      notify=True)
+
+    def compress(self):
+        """Make a low-poly copy of the model's current shape, save it with a dated name and open it."""
+        s = self.session
+        if not s or self.job is not None:
+            return
+        if s.scene.has_skin or getattr(s, "rig", None) is not None:
+            self.notice("Compress needs a model without a skeleton",
+                        "Simplifying the mesh would break its skin weights. Compress the Tripo model first, "
+                        "then rig it (Mixamo or Auto-rig).")
+            return
+        from . import lowpoly
+        dlg = QtWidgets.QDialog(self)
+        dlg.setWindowTitle("Compress")
+        form = QtWidgets.QFormLayout(dlg)
+        tris = len(s.tris)
+        form.addRow(QtWidgets.QLabel(f"Now: {tris:,} triangles. The copy keeps the shape you have now; the "
+                                     "original file isn't changed."))
+        target = QtWidgets.QSpinBox()
+        target.setRange(1000, 1000000)
+        target.setSingleStep(1000)
+        target.setGroupSeparatorShown(True)
+        target.setValue(min(settings.get("compress_triangles"), max(1000, tris)))
+        form.addRow("Target triangles", target)
+        tex = QtWidgets.QComboBox()
+        tex.addItems([str(v) for v in settings.TEXTURE_SIZES])
+        tex.setCurrentText(str(settings.get("compress_texture")))
+        form.addRow("Texture size (px)", tex)
+        form.addRow(QtWidgets.QLabel("Defaults come from Settings. Changes here apply to this copy only."))
+        bb = QtWidgets.QDialogButtonBox(QtWidgets.QDialogButtonBox.Ok | QtWidgets.QDialogButtonBox.Cancel)
+        bb.button(QtWidgets.QDialogButtonBox.Ok).setText("Compress")
+        bb.accepted.connect(dlg.accept)
+        bb.rejected.connect(dlg.reject)
+        form.addRow(bb)
+        if not self.quiet and dlg.exec() != QtWidgets.QDialog.Accepted:
+            return
+        n_target, size = target.value(), int(tex.currentText())
+        path = export_name(s.scene.path, "lowpoly", ".glb")
+
+        def done(res):
+            note = ("Texture baked onto new UVs." if res.get("textured")
+                    else "No texture carried over (only GLB textures are read).")
+            self._saved_banner(f"Compressed: {res['from_triangles']:,} to {res['triangles']:,} triangles",
+                               path, note + " Opening it now; the original file is unchanged.")
+            self.dirty = False   # the copy keeps the current shape
+            self.open_file(path)
+
+        self.run_job("Compressing", lambda pr: lowpoly.make_lowpoly(s, path, n_target, size, progress=pr), done,
+                     notify=True)
+
+    def open_settings(self):
+        """Defaults that last between runs (saved in the app's data folder)."""
+        dlg = QtWidgets.QDialog(self)
+        dlg.setWindowTitle("Settings")
+        form = QtWidgets.QFormLayout(dlg)
+        form.addRow(QtWidgets.QLabel("<b>Compress</b>"))
+        target = QtWidgets.QSpinBox()
+        lo, hi = settings.RANGES["compress_triangles"]
+        target.setRange(lo, hi)
+        target.setSingleStep(500)
+        target.setGroupSeparatorShown(True)
+        target.setValue(settings.get("compress_triangles"))
+        target.setToolTip(f"Triangles in the light copy. Default {settings.DEFAULTS['compress_triangles']:,}.")
+        form.addRow("Target triangles", target)
+        tex = QtWidgets.QComboBox()
+        tex.addItems([str(v) for v in settings.TEXTURE_SIZES])
+        tex.setCurrentText(str(settings.get("compress_texture")))
+        form.addRow("Texture size (px)", tex)
+        bb = QtWidgets.QDialogButtonBox(QtWidgets.QDialogButtonBox.Save | QtWidgets.QDialogButtonBox.Cancel
+                                        | QtWidgets.QDialogButtonBox.RestoreDefaults)
+
+        def restore():
+            target.setValue(settings.DEFAULTS["compress_triangles"])
+            tex.setCurrentText(str(settings.DEFAULTS["compress_texture"]))
+        bb.button(QtWidgets.QDialogButtonBox.RestoreDefaults).clicked.connect(restore)
+        bb.accepted.connect(dlg.accept)
+        bb.rejected.connect(dlg.reject)
+        form.addRow(bb)
+        self._settings_dialog = dlg     # for tests
+        self._settings_fields = (target, tex)
+        if not self.quiet and dlg.exec() != QtWidgets.QDialog.Accepted:
+            return
+        ok = settings.save({"compress_triangles": target.value(), "compress_texture": int(tex.currentText())})
+        if ok:
+            self.status.showMessage(f"Settings saved: Compress target {settings.get('compress_triangles'):,} "
+                                    f"triangles, {settings.get('compress_texture')} px texture", 6000)
+        else:
+            self.banners.add("warn", "Settings couldn't be saved",
+                             "They apply until you close the app. The log has the reason.")
+        if self.session:
+            self.update_hints()
 
     def autorig(self):
         s = self.session
@@ -1341,7 +1446,7 @@ class Window(QtWidgets.QMainWindow):
         self.v3d.show_model(s, s.view_verts(), meas)
 
 
-_STAMP_RE = re.compile(r"_(reshaped|rigged|mixamo|diagnostics)_\d{4}-\d{2}-\d{2}_\d{4,6}(_\d+)?$")
+_STAMP_RE = re.compile(r"_(reshaped|rigged|mixamo|diagnostics|lowpoly)_\d{4}-\d{2}-\d{2}_\d{4,6}(_\d+)?$")
 
 
 def model_stem(path):

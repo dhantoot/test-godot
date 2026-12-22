@@ -33,7 +33,14 @@ def selftest(report):
             res["fbx_bones"] = len(s2.scene.bones)
             res["fbx_hip"] = round(s2.base.widths[10], 1)
             s.export_mixamo_zip(os.path.join(tmp, "dummy.zip"))
-            ok = all(abs(a - b_) <= 1.5 for a, b_ in res["fit"].values()) and res["fbx_bones"] > 20
+            # compress: simplify, new UVs, bake (checks the packaged libraries load)
+            from bodyedit import lowpoly
+            s3 = core.Session(obj)
+            lp = lowpoly.make_lowpoly(s3, os.path.join(tmp, "dummy_lowpoly.glb"), target=1500, tex_size=256)
+            res["lowpoly_triangles"] = lp["triangles"]
+            res["lowpoly_reopened"] = len(core.Session(lp["path"]).tris)
+            ok = (all(abs(a - b_) <= 1.5 for a, b_ in res["fit"].values()) and res["fbx_bones"] > 20
+                  and 0 < res["lowpoly_triangles"] <= 1600)
             res["ok"] = bool(ok)
         try:
             from PySide6 import QtWidgets  # noqa: F401

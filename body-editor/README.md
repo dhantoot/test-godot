@@ -13,8 +13,15 @@ PLUS HEROES body width map and reshapes each band to the width you set.
    (hips, legs, shoulders) move with it, so the rig still bends in the right
    places.
 
-**Auto-rig** adds a basic Mixamo-named skeleton (27 joints, no fingers) to a
-model that has none, when you can't use Mixamo. Mixamo's own rig is better.
+**Compress** (optional, right after opening a Tripo GLB) makes a light copy,
+about 26,500 triangles by default, with the texture baked onto new UVs, and
+opens it. Change the target and texture size in **Settings** (kept between
+runs). It's off for a model that already has a skeleton.
+
+**Auto-rig** adds Mixamo's Standard 65-bone skeleton to a model that has none,
+when you can't use Mixamo.
+
+Every export gets a dated name: `<model>_<reshaped|rigged|mixamo|lowpoly>_<YYYY-MM-DD_HHMM>`.
 
 ## How it measures
 

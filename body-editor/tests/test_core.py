@@ -257,3 +257,40 @@ def test_mixamo_zip_leaves_skeleton_out(tmp_path):
     assert m.skeleton_info() == (0, "")
     assert not m.scene.has_skin
     assert len(m.rest) == len(r.rest)
+
+
+def test_compress_keeps_shape(tmp_path):
+    from bodyedit import lowpoly
+    s = core.Session(_dummy(tmp_path))
+    b = s.base.widths
+    out = str(tmp_path / "low.glb")
+    r = lowpoly.make_lowpoly(s, out, target=1500, tex_size=256)
+    assert 1000 <= r["triangles"] <= 1600
+    low = core.Session(out)
+    assert len(low.tris) == r["triangles"]
+    for n in (5, 7, 10, 14):
+        assert abs(low.base.widths[n] - b[n]) <= 0.06 * b[n] + 3, n
+    z = str(tmp_path / "low.zip")
+    lowpoly.make_lowpoly(s, z, target=1500, tex_size=256)
+    import zipfile
+    assert sorted(zipfile.ZipFile(z).namelist()) == ["low.mtl", "low.obj", "low.png"]
+
+
+def test_settings_default_and_kept(tmp_path, monkeypatch):
+    from bodyedit import settings
+    p = tmp_path / "settings.json"
+    monkeypatch.setenv("BODYEDIT_SETTINGS", str(p))
+    settings._cache = None
+    assert settings.get("compress_triangles") == 26500
+    assert settings.get("compress_texture") == 2048
+    assert settings.save({"compress_triangles": 30000, "compress_texture": 4096})
+    settings._cache = None
+    assert settings.get("compress_triangles") == 30000 and settings.get("compress_texture") == 4096
+    p.write_text('{"compress_triangles": 5, "compress_texture": 999}')
+    settings._cache = None
+    assert settings.get("compress_triangles") == 1000          # clamped
+    assert settings.get("compress_texture") == 2048            # unknown size -> default
+    p.write_text("not json")
+    settings._cache = None
+    assert settings.get("compress_triangles") == 26500         # broken file -> defaults
+    settings._cache = None
