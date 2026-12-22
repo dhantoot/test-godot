@@ -129,25 +129,35 @@ def orient(names, parents, joints, basis):
     """Global rest rotation of every joint (world), Mixamo style.
 
     basis: 3x3 whose columns are Mixamo's X (character's left), Y (up) and
-    Z (front) in world coordinates."""
+    Z (front) in world coordinates.
+
+    Mixamo animations store absolute local rotations that assume every bone
+    is unrotated in T-pose. So every joint keeps the basis (local rotation
+    0) and the bone offsets go into the translations, as in Mixamo's own
+    rigs. Only the arms are different: when the model is in A-pose, the arm
+    gets the rotation from T-pose to the model's pose, and the bones below
+    it keep T-pose offsets, so an animation lifts the arm to where Mixamo
+    expects it."""
     idx = {n.split(":")[-1]: i for i, n in enumerate(names)}
-    rots = [None] * len(names)
-    for i, n in enumerate(names):
-        short = n.split(":")[-1]
+    rots = np.array([basis.copy() for _ in names])
+    children = {}
+    for i, p in enumerate(parents):
+        children.setdefault(p, []).append(i)
+    for short in ("LeftArm", "RightArm"):
         c = MAIN_CHILD.get(short)
-        if c is None or c not in idx:
-            rots[i] = None
+        if short not in idx or c not in idx:
             continue
+        i = idx[short]
         d = joints[idx[c]] - joints[i]
         if np.linalg.norm(d) < 1e-9:
-            rots[i] = basis.copy()
             continue
-        rots[i] = align(basis @ canonical_dir(short), d) @ basis
-    for i, r in enumerate(rots):  # end joints keep their parent's axes
-        if r is None:
-            p = parents[i]
-            rots[i] = rots[p] if p >= 0 and rots[p] is not None else basis.copy()
-    return np.array(rots)
+        r = align(basis @ canonical_dir(short), d) @ basis
+        stack = [i]
+        while stack:
+            k = stack.pop()
+            rots[k] = r
+            stack.extend(children.get(k, []))
+    return rots
 
 
 def euler_xyz(r):

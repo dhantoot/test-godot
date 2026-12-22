@@ -64,6 +64,14 @@ def test_autorig_fbx(tmp_path):
     assert abs(s2.base.widths[12] - b[12] * 1.05) <= 1.5
     # the skin weights sum to one
     assert np.allclose(s2.scene.skin_w.sum(1), 1, atol=1e-4)
+    # Mixamo's 65 bones, unrotated at rest except the arms (so Mixamo animations play)
+    from bodyedit import scene as S, fbx_io
+    limbs = {fbx_io.object_name(n): n for n in s2.scene.ix.objs.values()
+             if n.name == "Model" and S.obj_class(n) == "LimbNode"}
+    assert len(limbs) == 65
+    for name, node in limbs.items():
+        if not any(k in name for k in ("Arm", "Hand")):
+            assert np.abs(np.asarray(node.p70_value("Lcl Rotation", [0, 0, 0]), float)).max() < 1e-3, name
 
 
 def test_rigged_reshape_moves_joints(tmp_path):

@@ -88,15 +88,6 @@ def build(session, progress=None) -> Rig:
         J[name] = (parent, np.array([xx, m.top - tt * H, zz]), leaf, is_arm)
         order.append(name)
 
-    # heights follow a Mixamo-rigged reference figure, relative to the crotch
-    put("Hips", None, tc - 0.085, cx, tz(tc - 0.085))
-    put("Spine", "Hips", tc - 0.14, cx, tz(tc - 0.14))
-    put("Spine1", "Spine", tc - 0.20, cx, tz(tc - 0.20))
-    put("Spine2", "Spine1", (tc - 0.20 + tn + 0.03) / 2, cx, tz((tc - 0.20 + tn + 0.03) / 2))
-    put("Neck", "Spine2", tn + 0.025, cx, tz(tn + 0.025))
-    put("Head", "Neck", tn - 0.02, cx, tz(tn - 0.02))
-    put("HeadTop_End", "Head", 0.0, cx, tz(0.03), leaf=True)
-
     # which way the character faces: the feet point forward
     feet = body & (t > 0.94)
     if feet.sum() > 5:
@@ -104,6 +95,29 @@ def build(session, progress=None) -> Rig:
         facing = 1.0 if (z[feet].max() - za) >= (za - z[feet].min()) else -1.0
     else:
         facing = 1.0
+
+    centre = body & (np.abs(x - cx) < 0.04 * H)
+
+    def tzf(tt, frac):
+        """Depth at a fraction of the way from the back to the front of the
+        body, like Mixamo, whose spine sits nearer the back."""
+        sel = _slab(centre, t, tt, 0.012)
+        if sel.sum() < 3:
+            return tz(tt)
+        lo, hi = float(z[sel].min()), float(z[sel].max())
+        back, front = (lo, hi) if facing > 0 else (hi, lo)
+        return back + frac * (front - back)
+
+    # heights and depths follow a Mixamo-rigged reference figure, relative to the crotch
+    put("Hips", None, tc - 0.085, cx, tzf(tc - 0.085, 0.50))
+    put("Spine", "Hips", tc - 0.14, cx, tzf(tc - 0.14, 0.42))
+    put("Spine1", "Spine", tc - 0.20, cx, tzf(tc - 0.20, 0.33))
+    t2 = (tc - 0.20 + tn + 0.03) / 2 + 0.006
+    put("Spine2", "Spine1", t2, cx, tzf(t2, 0.30))
+    put("Neck", "Spine2", tn + 0.04, cx, tzf(tn + 0.04, 0.45))
+    put("Head", "Neck", tn - 0.02, cx, tzf(tn - 0.02, 0.42))
+    put("HeadTop_End", "Head", 0.0, cx, tz(0.03), leaf=True)
+
     left_sign = float(np.sign(np.cross(fr.axis_vec("up"), fr.axis_vec("depth") * facing) @ fr.axis_vec("lat")))
     if left_sign == 0:
         left_sign = 1.0
@@ -120,27 +134,36 @@ def build(session, progress=None) -> Rig:
         arm_pts = {}
         if sel_arm.sum() > 20:
             a = vf[sel_arm]
-            ap = m.armpit_row[0 if side < 0 else 1]
-            t_ap = (ap / REF_HEIGHT) if ap else 0.22
-            base = np.array([cx, m.top - t_ap * H, tz(t_ap)])
-            d = np.linalg.norm(a - base, axis=1)
+            # The arm joint stays put whatever the arm pose: Mixamo puts it
+            # about 0.104 of the height out from the centre line, a little
+            # below the neck.
+            aj = np.array([cx + side * 0.104 * H, m.top - (tn + 0.076) * H, 0.0])
+            near = (np.abs(vf[:, 0] - aj[0]) < 0.012 * H) & (np.abs(vf[:, 1] - aj[1]) < 0.03 * H)
+            aj[2] = float(vf[near, 2].mean()) if near.sum() >= 3 else tz(tn + 0.076)
+            d = np.linalg.norm(a - aj, axis=1)
             tip = a[np.argmax(d)]
-            ax = tip - base
-            ax /= np.linalg.norm(ax)
-            lam = (a - base) @ ax
-            lo, hi = np.percentile(lam, 1.5), lam.max()
+            L = float(d.max())
+            ax = (tip - aj) / max(L, 1e-9)
+            lam = (a - aj) @ ax
 
             def at(f, width=0.04):
-                sel = np.abs(lam - (lo + f * (hi - lo))) < width * (hi - lo)
+                sel = np.abs(lam - f * L) < width * L
                 if sel.sum() < 3:
-                    return base + ax * (lo + f * (hi - lo))
+                    return aj + ax * f * L
                 return a[sel].mean(0)
 
-            # Mixamo proportions: elbow at 35 %, wrist at 70 % of shoulder-to-fingertip
-            for name, f, parent in (("Arm", 0.07, "Shoulder"), ("ForeArm", 0.37, "Arm"), ("Hand", 0.70, "ForeArm")):
-                arm_pts[name] = at(f)
+            # Mixamo proportions: elbow at 34 %, wrist at 68 % of shoulder-to-fingertip
+            arm_pts["Arm"] = aj
+            arm_pts["ForeArm"] = at(0.34)
+            arm_pts["Hand"] = at(0.68)
+            for name, parent in (("Arm", "Shoulder"), ("ForeArm", "Arm"), ("Hand", "ForeArm")):
                 J[sname + name] = (sname + parent, arm_pts[name], False, True)
                 order.append(sname + name)
+            # Mixamo's shoulder joint is level with the arm joint, between it and the spine
+            sh = J[sname + "Shoulder"][1]
+            sh[1] = arm_pts["Arm"][1] + 0.002 * H
+            sh[0] = cx + side * 0.034 * H
+            sh[2] = 0.5 * (arm_pts["Arm"][2] + J["Spine2"][1][2])
         else:
             # no arm found: a stub along the template so the skeleton is complete
             sh = np.array([cx + side * 0.07 * H, m.top - (tn + 0.06) * H, tz(tn + 0.06)])
