@@ -204,13 +204,37 @@ class View3D(QtWidgets.QWidget):
             return
         self.ok = False
         self.view.hide()
+        import sys
+        soft = "--software-gl" in sys.argv or bool(os.environ.get("BODYEDIT_SOFTWARE_GL"))
+        box = QtWidgets.QWidget()
+        bl = QtWidgets.QVBoxLayout(box)
+        bl.addStretch(1)
         lab = QtWidgets.QLabel(
-            "The 3D view could not start: this PC's OpenGL driver is too old or missing.\n\n"
-            "Everything else works. To try software drawing, start the editor with\n"
-            "--software-gl, or update the graphics driver.")
+            "The 3D view could not start: this PC's OpenGL driver is too old or missing.\n"
+            "Everything else works, including the front silhouette."
+            + ("" if soft else "\n\nYou can restart with software drawing, which is slower but needs no driver."))
         lab.setAlignment(QtCore.Qt.AlignCenter)
         lab.setWordWrap(True)
-        self.lay.addWidget(lab)
+        bl.addWidget(lab)
+        if not soft:
+            btn = QtWidgets.QPushButton("Restart with software 3D")
+            btn.clicked.connect(self.restart_software)
+            bl.addWidget(btn, 0, QtCore.Qt.AlignCenter)
+        bl.addStretch(1)
+        self.lay.addWidget(box)
+
+    def restart_software(self):
+        import sys
+        win = self.window()
+        args = [a for a in sys.argv[1:] if a != "--software-gl"]
+        path = getattr(getattr(win, "session", None), "scene", None)
+        if path is not None and path.path not in args:
+            args = [path.path] + [a for a in args if not os.path.isfile(a)]
+        exe = sys.executable
+        if not getattr(sys, "frozen", False):
+            args = [os.path.abspath(sys.argv[0])] + args
+        QtCore.QProcess.startDetached(exe, args + ["--software-gl"])
+        QtWidgets.QApplication.quit()
 
     def show_model(self, session, verts, meas, show_bands=True):
         if not self.ok:

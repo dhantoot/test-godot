@@ -37,10 +37,13 @@ jobs:
         run: |
           $stamp = [System.TimeZoneInfo]::ConvertTimeBySystemTimeZoneId([DateTime]::UtcNow, "Singapore Standard Time").ToString("yyyy-MM-dd_HHmm")
           $name = "BodyShapeEditor_$stamp"
+          $qt = python -c "import PySide6, os; print(os.path.dirname(PySide6.__file__))"
+          $soft = Join-Path $qt "opengl32sw.dll"
           "EXE_NAME=$name.exe" | Out-File -FilePath $env:GITHUB_ENV -Append
           pyinstaller --noconfirm --onefile --windowed --name $name `
             --collect-submodules OpenGL --collect-submodules pyqtgraph.opengl `
             --exclude-module tkinter --exclude-module matplotlib --exclude-module scipy `
+            --add-binary "$soft;PySide6" `
             main.py
           Get-ChildItem dist
 
