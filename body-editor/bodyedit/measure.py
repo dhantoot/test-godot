@@ -173,6 +173,7 @@ class Measurement:
     armpit_row: tuple = (None, None)
     arm_w: np.ndarray | None = None                 # per vertex 0..1
     arm_source: str = ""
+    loose_w: object = None
 
     @property
     def height(self):
@@ -235,7 +236,7 @@ def _leg_runs(row, cx):
 
 
 def measure(world, tris, frame: Frame, arm_w=None, arm_source="", geometric_arms=True, weld=None,
-            progress=None):
+            progress=None, loose_w=None):
     """Measure all 22 bands. world: (N,3). arm_w: optional per-vertex arm weight."""
     from .progress import ensure
     pr = ensure(progress)
@@ -269,12 +270,19 @@ def measure(world, tris, frame: Frame, arm_w=None, arm_source="", geometric_arms
         arm_w, info = geometric_arm_weight(px, tris, full, cx, len(world), weld, zpx=zpx)
         if any(a is not None for a in info.get("slice_armpit", ())):
             log.info("Arms found in 3D slices from rows %s", info["slice_armpit"])
+        if loose_w is None and info.get("loose") is not None and info["loose"].any():
+            loose_w = info["loose"].astype(float)
+            log.info("Loose parts beside the body (hair, straps): %d vertices, left out of rows 5-21",
+                     int(info["loose"].sum()))
         m.armpit_row = info["armpit"]
         arm_source = "shape"
     m.arm_w = arm_w
+    m.loose_w = loose_w
     m.arm_source = arm_source
     if arm_w is not None and len(tris):
         tri_arm = arm_w[tris].mean(1) > 0.5
+        if loose_w is not None:
+            tri_arm |= np.asarray(loose_w)[tris].mean(1) > 0.5
         body = rasterize(px, tris[~tri_arm], shape)
     else:
         body = full
@@ -391,9 +399,22 @@ def geometric_arm_weight(px, tris, full, cx, n_vert, weld=None, zpx=None):
 
     Below the armpit an arm is any part outside the torso's own run of the
     row. Above the armpit (the shoulder) it is anything outside the torso
-    edge measured at the armpit."""
+    edge measured at the armpit.
+
+    Arms close to the body and loose parts (hair, straps) are found first in
+    3D slices; loose parts are taken out of the silhouette before the
+    front-view rules run, so a lock of hair is never mistaken for an arm or
+    for the torso."""
     rows, _ = full.shape
     c = int(round(cx))
+    sl, sl_info = None, {"armpit": (None, None), "xa": (None, None), "loose": np.zeros(n_vert, bool),
+                         "sure_torso": np.zeros(n_vert, bool)}
+    if zpx is not None:
+        sl, sl_info = slice_arm_weight(px, zpx, tris, cx, int(0.17 * REF_HEIGHT),
+                                       min(int(0.68 * REF_HEIGHT), rows) - 2)
+    loose = sl_info["loose"]
+    if loose.any():
+        full = rasterize(px, tris[~(loose[tris].mean(1) > 0.5)], full.shape)
     torso_iv = np.full((rows, 2), np.nan)
     crotch_row = rows
     for r in range(int(0.10 * REF_HEIGHT), int(0.80 * REF_HEIGHT)):
@@ -469,14 +490,11 @@ def geometric_arm_weight(px, tris, full, cx, n_vert, weld=None, zpx=None):
     ri = np.clip(np.floor(row).astype(int), 0, rows - 1)
     left = col < cx
     # arms that touch the torso in the front view but are apart in 3D
-    sl, sl_info = None, {"armpit": (None, None), "xa": (None, None)}
-    if zpx is not None and not all(tpose):
-        sl, sl_info = slice_arm_weight(px, zpx, tris, cx, int(0.17 * REF_HEIGHT), min(int(0.68 * REF_HEIGHT), rows) - 2)
     arm = np.zeros(n_vert)
     for s, sel_side in ((0, left), (1, ~left)):
         ap, xs = armpit[s], xa[s]
         sl_ap = None if (sl is None or tpose[s]) else sl_info["armpit"][s]
-        if sl_ap is not None and ap is None:
+        if sl_ap is not None:
             # the front view never showed a gap: take the armpit and torso edge from the slices
             ap, xs = sl_ap, sl_info["xa"][s]
             armpit[s] = ap
@@ -509,11 +527,12 @@ def geometric_arm_weight(px, tris, full, cx, n_vert, weld=None, zpx=None):
             low = (ri >= crotch_row) & (ri < int(0.68 * REF_HEIGHT))
             arm += (sel_side & low & _outside_legs(full, ri, col, cx, s, crotch_row))
     arm = np.clip(arm, 0, 1)
+    arm[loose] = 0.0
     arm = _whole_arm_pieces(arm, tris, ri, left, armpit, tpose, n_vert, weld)
     arm = smooth_on_mesh(arm, tris, n_vert, iters=2, weld=weld)
     arm = (arm > 0.5).astype(float)
     return arm, {"armpit": tuple(armpit), "xa": tuple(xa), "crotch_row": crotch_row, "tpose": tuple(tpose),
-                 "slice_armpit": tuple(sl_info["armpit"])}
+                 "slice_armpit": tuple(sl_info["armpit"]), "loose": loose}
 
 
 def _whole_arm_pieces(arm, tris, ri, left, armpit, tpose, n_vert, weld=None):
@@ -631,19 +650,24 @@ def _components(cells):
 
 
 def slice_arm_weight(px, zpx, tris, cx, r_lo, r_hi, step=6, cell=4.0):
-    """Arms that hang close to the body, found in 3D.
+    """Arms that hang close to the body, and loose parts such as hair, found in 3D.
 
-    Seen from the front an arm can overlap the torso, but cut the mesh
-    horizontally and the arm is still its own loop next to the torso's. The
-    torso is the loop that spans the centre line; a loop wholly to one side
-    of it that continues down from the armpit is an arm. Returns per-vertex
-    0/1 and, per side, the highest row where the arm is apart (the armpit)
-    with the torso's edge column there."""
+    Seen from the front an arm or a lock of hair can overlap the torso, but
+    cut the mesh horizontally and each is still its own loop next to the
+    torso's. The torso is the loop that spans the centre line (below the
+    crotch, the biggest loop on each side). An arm is followed upwards from
+    its hand, the outermost loop low down, loop by loop to where it joins the
+    torso (the armpit). Any other loop beside the body is loose: hair, a
+    strap, a sleeve end. Returns per-vertex arm 0/1 and info with the armpit
+    row and torso edge per side, a per-vertex loose mask and a sure-torso
+    mask."""
     n_vert = len(px)
     arm = np.zeros(n_vert)
+    loose = np.zeros(n_vert, bool)
     sure_torso = np.zeros(n_vert, bool)   # on the torso loop in a slice where that side's arm is apart
+    empty = {"armpit": (None, None), "xa": (None, None), "sure_torso": sure_torso, "loose": loose}
     if len(tris) == 0 or r_hi <= r_lo:
-        return arm, {"armpit": (None, None), "xa": (None, None), "sure_torso": sure_torso}
+        return arm, empty
     rows = px[:, 1]
     tu = rows[tris]
     keep = (tu.max(1) >= r_lo - step) & (tu.min(1) <= r_hi + step)
@@ -656,11 +680,10 @@ def slice_arm_weight(px, zpx, tris, cx, r_lo, r_hi, step=6, cell=4.0):
     reach = float((tmax_all - tmin_all).max()) if len(tris) else 0.0
     vsel = np.nonzero((rows >= r_lo - step) & (rows <= r_hi + step))[0]
     vrow = rows[vsel]
-    track = [None, None]       # last accepted column range per side
-    tw_ref = None              # torso loop width higher up
-    last_row = [None, None]
-    armpit = [None, None]
-    xa = [None, None]
+    ccx = cx / cell
+    H = REF_HEIGHT / cell        # body height in cells
+    tw_ref = None                # torso loop width at the waist and hips
+    slices = []                  # per cut: row, labels, loop info, body loops, torso edges
     for r in range(int(r_lo), int(r_hi), step):
         y = r + 0.5
         a_ = np.searchsorted(tmin_all, y - reach - 1)
@@ -677,22 +700,26 @@ def slice_arm_weight(px, zpx, tris, cx, r_lo, r_hi, step=6, cell=4.0):
         start = np.repeat(np.cumsum(k) - k, k)
         f = (np.arange(len(rep)) - start) / np.repeat(k, k)
         pts = p0[rep] + f[:, None] * (p1[rep] - p0[rep])
-        cl = np.floor(pts / cell).astype(np.int64)
-        cl = np.unique(cl, axis=0)
+        cl = np.unique(np.floor(pts / cell).astype(np.int64), axis=0)
         cells = set(map(tuple, cl.tolist()))
         lab, n = _components(cells)
         if n < 2:
             continue
         info = {}
         for c, i in lab.items():
-            a = info.setdefault(i, [c[0], c[0], 0])
+            a = info.setdefault(i, [c[0], c[0], 0, 0.0, 0.0])
             a[0] = min(a[0], c[0])
             a[1] = max(a[1], c[0])
             a[2] += 1
-        ccx = cx / cell
-        spans = [i for i, (a, b, s) in info.items() if a <= ccx <= b]
+            a[3] += c[0]
+            a[4] += c[1]
+        for a in info.values():
+            a[3] /= a[2]
+            a[4] /= a[2]
+        spans = [i for i, a in info.items() if a[0] <= ccx <= a[1]]
         body_ids = set(spans)
         sliver = False
+        torso = None
         if spans:
             torso = max(spans, key=lambda i: info[i][2])
             tw = info[torso][1] - info[torso][0]
@@ -703,84 +730,134 @@ def slice_arm_weight(px, zpx, tris, cx, r_lo, r_hi, step=6, cell=4.0):
         if spans and not sliver:
             ta, tb = info[torso][0], info[torso][1]
         else:
-            # below the crotch: the body is the biggest loop on each side (the thighs)
-            if track[0] is None and track[1] is None:
+            if r < 0.40 * REF_HEIGHT:
                 continue
+            # below the crotch: the body is the biggest loop on each side (the thighs)
             for s_ in (0, 1):
-                side_ids = [i for i, (a, b, c_) in info.items()
-                            if i not in spans and ((a + b) / 2 < ccx) == (s_ == 0)]
+                side_ids = [i for i, a in info.items() if i not in spans and (a[3] < ccx) == (s_ == 0)]
                 if side_ids:
                     body_ids.add(max(side_ids, key=lambda i: info[i][2]))
             if not body_ids:
                 continue
             ta = min(info[i][0] for i in body_ids)
             tb = max(info[i][1] for i in body_ids)
-        arm_ids = set()
-        sides_found = [False, False]
-        for s in (0, 1):
-            cands = []
-            for i, (a, b, cnt) in info.items():
-                if i in body_ids or cnt < 6:
-                    continue
-                if (s == 0 and b < ccx) or (s == 1 and a > ccx):
-                    cands.append(i)
-            ok = []
-            for i in cands:
-                a, b, _ = info[i]
-                if track[s] is None:
-                    # an arm starts near the torso's side, not far out (a T-pose hand)
-                    edge = 0.03 * REF_HEIGHT / cell
-                    if r < 0.42 * REF_HEIGHT and ((s == 0 and ta - 0.12 * REF_HEIGHT / cell <= b and a <= ta + edge)
-                                                  or (s == 1 and a <= tb + 0.12 * REF_HEIGHT / cell
-                                                      and b >= tb - edge)):
-                        ok.append(i)
-                else:
-                    pa, pb = track[s]
-                    if a <= pb + 3 and b >= pa - 3:
-                        ok.append(i)
-            if ok:
-                if track[s] is None:
-                    armpit[s] = r
-                    xa[s] = (ta if s == 0 else tb + 1) * cell
-                track[s] = (min(info[i][0] for i in ok), max(info[i][1] for i in ok))
-                last_row[s] = r
-                arm_ids.update(ok)
-                sides_found[s] = True
-            elif track[s] is not None and r - last_row[s] > int(0.10 * REF_HEIGHT):
-                track[s] = (1e9, -1e9)   # lost for good: nothing further down joins it
-        if not arm_ids:
+        side_loops = [[], []]
+        for i, a in info.items():
+            if i in body_ids or a[2] < 6:
+                continue
+            if a[1] < ccx:
+                side_loops[0].append(i)
+            elif a[0] > ccx:
+                side_loops[1].append(i)
+        slices.append(dict(r=r, y=y, lab=lab, cl=cl, info=info, body=body_ids, ta=ta, tb=tb, side=side_loops))
+    if not slices:
+        return arm, empty
+    armpit = [None, None]
+    xa = [None, None]
+    arm_loops = [dict() for _ in slices]   # slice index -> set of loop ids per side
+    for s in (0, 1):
+        # the hand: the lowest cut, between 35 % and the bottom of the range, whose
+        # outermost loop on this side reaches past the body
+        start = None
+        for k in range(len(slices) - 1, -1, -1):
+            sl_ = slices[k]
+            if sl_["r"] < 0.35 * REF_HEIGHT:
+                break
+            ids = sl_["side"][s]
+            if not ids:
+                continue
+            out = min(ids, key=lambda i: sl_["info"][i][0]) if s == 0 else max(ids, key=lambda i: sl_["info"][i][1])
+            a = sl_["info"][out]
+            body_edge = sl_["ta"] if s == 0 else sl_["tb"]
+            reach_out = (a[0] <= body_edge + 0.01 * H) if s == 0 else (a[1] >= body_edge - 0.01 * H)
+            if reach_out and max(a[1] - a[0], 1) <= 0.12 * H:
+                start = (k, out)
+                break
+        if start is None:
             continue
-        # label grid, grown a little so vertices off the cut plane find their loop
+        k, cur = start
+        a0 = slices[k]["info"][cur]
+        prev = [i for i in slices[k]["side"][s]
+                if np.hypot(slices[k]["info"][i][3] - a0[3], slices[k]["info"][i][4] - a0[4]) <= 0.05 * H]
+        arm_loops[k].setdefault(s, set()).update(prev)
+        misses = 0
+        top = k
+        for j in range(k - 1, -1, -1):
+            sl_ = slices[j]
+            ids = sl_["side"][s]
+            pinfo = slices[top]["info"]
+            wts = np.array([pinfo[i][2] for i in prev], float)
+            pc = (np.array([[pinfo[i][3], pinfo[i][4]] for i in prev]) * wts[:, None]).sum(0) / wts.sum()
+            pdia = max(max(pinfo[i][1] for i in prev) - min(pinfo[i][0] for i in prev), 0.02 * H)
+            # a hand splits into fingers: take every loop within the arm's reach
+            R = max(0.04 * H, 0.9 * pdia)
+            best = []
+            for i in ids:
+                a = sl_["info"][i]
+                d = np.hypot(a[3] - pc[0], a[4] - pc[1])
+                if d <= R:
+                    best.append((d, i))
+            if not best:
+                misses += 1
+                if misses > 3:
+                    break
+                continue
+            pick = [i for d, i in best]
+            arm_loops[j].setdefault(s, set()).update(pick)
+            prev, top, misses = pick, j, 0
+        armpit[s] = slices[top]["r"]
+        # torso edge at the armpit: the narrowest just below it, so hair or a strap that
+        # touches both torso and arm in one cut doesn't push it out
+        below = [j for j in range(top, min(len(slices), top + 5)) if s in arm_loops[j]] or [top]
+        if s == 0:
+            xa[s] = max(slices[j]["ta"] for j in below) * cell
+        else:
+            xa[s] = (min(slices[j]["tb"] for j in below) + 1) * cell
+    # label the vertices of each cut: 0 body, 1 arm, 2 loose
+    for k, sl_ in enumerate(slices):
+        arms_here = set().union(*arm_loops[k].values()) if arm_loops[k] else set()
+        # loose: other loops that hang against the body (hair, straps); loops far out are
+        # hands or raised arms the walk missed, and are left to the front-view rules
+        near_body = 0.03 * H
+        loose_ids = {i for i in set(sl_["side"][0]) | set(sl_["side"][1])
+                     if sl_["info"][i][0] <= sl_["tb"] + near_body and sl_["info"][i][1] >= sl_["ta"] - near_body}
+        loose_ids -= arms_here
+        # a loop right next to an arm loop is a finger or the far side of the hand, not hair
+        if arms_here and loose_ids:
+            inf = sl_["info"]
+            ac = [(inf[i][3], inf[i][4]) for i in arms_here]
+            loose_ids = {i for i in loose_ids
+                         if min(np.hypot(inf[i][3] - a, inf[i][4] - b) for a, b in ac) > 0.05 * H}
+        if not arms_here and not loose_ids:
+            continue
+        lab, cl = sl_["lab"], sl_["cl"]
         lo = cl.min(0) - 3
         hi = cl.max(0) + 4
         grid = -np.ones(tuple(hi - lo), np.int8)
         for c, i in lab.items():
-            grid[c[0] - lo[0], c[1] - lo[1]] = 1 if i in arm_ids else 0
+            grid[c[0] - lo[0], c[1] - lo[1]] = 1 if i in arms_here else (2 if i in loose_ids else 0)
         for _ in range(3):
             g = grid
-            nb_torso = np.zeros(g.shape, bool)
-            nb_arm = np.zeros(g.shape, bool)
+            nb = [np.zeros(g.shape, bool) for _ in range(3)]
             for da in (-1, 0, 1):
                 for db in (-1, 0, 1):
                     sh = np.roll(np.roll(g, da, 0), db, 1)
-                    nb_torso |= sh == 0
-                    nb_arm |= sh == 1
-            empty = g < 0
-            g = np.where(empty & nb_torso, 0, np.where(empty & nb_arm, 1, g)).astype(np.int8)
-            grid = g
-        near = np.abs(vrow - y) <= step / 2 + 0.5
+                    for v in range(3):
+                        nb[v] |= sh == v
+            e_ = g < 0
+            grid = np.where(e_ & nb[0], 0, np.where(e_ & nb[1], 1, np.where(e_ & nb[2], 2, g))).astype(np.int8)
+        near = np.abs(vrow - sl_["y"]) <= step / 2 + 0.5
         vi = vsel[near]
         c0 = np.floor(px[vi, 0] / cell).astype(np.int64) - lo[0]
         c1 = np.floor(zpx[vi] / cell).astype(np.int64) - lo[1]
         inside = (c0 >= 0) & (c1 >= 0) & (c0 < grid.shape[0]) & (c1 < grid.shape[1])
-        hit = np.zeros(len(vi), bool)
-        hit[inside] = grid[c0[inside], c1[inside]] == 1
-        arm[vi[hit]] = 1.0
-        tor = np.zeros(len(vi), bool)
-        tor[inside] = grid[c0[inside], c1[inside]] == 0
-        on_side = np.where(px[vi, 0] < cx, sides_found[0], sides_found[1])
-        sure_torso[vi[tor & on_side]] = True
-    return arm, {"armpit": tuple(armpit), "xa": tuple(xa), "sure_torso": sure_torso}
+        g = np.full(len(vi), -1, np.int8)
+        g[inside] = grid[c0[inside], c1[inside]]
+        arm[vi[g == 1]] = 1.0
+        loose[vi[g == 2]] = True
+        on_side = np.where(px[vi, 0] < cx, 0 in arm_loops[k], 1 in arm_loops[k])
+        sure_torso[vi[(g == 0) & on_side]] = True
+    return arm, {"armpit": tuple(armpit), "xa": tuple(xa), "sure_torso": sure_torso, "loose": loose}
 
 
 # ------------------------------------------------------------ light copy

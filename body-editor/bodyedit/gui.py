@@ -100,7 +100,7 @@ def silhouette_image(meas, base=None):
         p.setPen(QtGui.QPen(ARMS))
         p.setFont(QtGui.QFont("Segoe UI", 24))
         src = {"shape": "shape", "rig": "rig"}.get(meas.arm_source, meas.arm_source)
-        p.drawText(20, h - 60, f"Red: arms (found from the {src}), left out of rows 5-21")
+        p.drawText(20, h - 60, f"Red: arms (found from the {src}) and loose parts like hair, left out of rows 5-21")
     p.end()
     return out
 
@@ -207,7 +207,62 @@ class View3D(QtWidgets.QWidget):
                         logs.log.error("3D view failed: %s\n%s", e, traceback.format_exc())
                         QtCore.QTimer.singleShot(0, outer.show_failure)
 
-            self.view = SafeView()
+            class Labels(QtWidgets.QWidget):
+                """Row labels drawn over the 3D view at the end of each green line."""
+
+                def __init__(self, view):
+                    super().__init__(view)
+                    self.view = view
+                    self.items = []
+                    self.setAttribute(QtCore.Qt.WA_TransparentForMouseEvents)
+                    self.setAttribute(QtCore.Qt.WA_NoSystemBackground)
+
+                def paintEvent(self, ev):
+                    if not self.items or self.view.failed:
+                        return
+                    try:
+                        v = self.view
+                        vp = v.getViewport()
+                        m = (np.array(v.projectionMatrix(vp, vp).data(), float).reshape(4, 4).T
+                             @ np.array(v.viewMatrix().data(), float).reshape(4, 4).T)
+                        w, h = self.width(), self.height()
+                        p = QtGui.QPainter(self)
+                        p.setRenderHint(QtGui.QPainter.TextAntialiasing)
+                        p.setFont(QtGui.QFont("Segoe UI", 9))
+                        p.setPen(QtGui.QColor(92, 235, 158))
+                        fm = p.fontMetrics()
+                        for pos, text, *opt in self.items:
+                            c = m @ np.array([pos[0], pos[1], pos[2], 1.0])
+                            if c[3] <= 1e-9:
+                                continue
+                            x = (c[0] / c[3] * 0.5 + 0.5) * w
+                            y = (1 - (c[1] / c[3] * 0.5 + 0.5)) * h
+                            tw = fm.horizontalAdvance(text)
+                            left = bool(opt and opt[0] == "left")
+                            x0 = x - tw - 8 if left else x + 6
+                            # a dark backing so the label reads over the model
+                            p.fillRect(QtCore.QRectF(x0 - 3, y - fm.ascent() / 2 - 3, tw + 6, fm.height() + 2),
+                                       QtGui.QColor(16, 20, 28, 170))
+                            p.drawText(QtCore.QPointF(x0, y + fm.ascent() / 2 - 1), text)
+                        p.end()
+                    except Exception as e:
+                        logs.log.debug("3D labels skipped: %s", e)
+
+            class LabelledView(SafeView):
+                def __init__(self):
+                    super().__init__()
+                    self.labels = Labels(self)
+
+                def resizeEvent(self, e):
+                    super().resizeEvent(e)
+                    self.labels.setGeometry(self.rect())
+
+                def update(self, *a):
+                    super().update(*a)
+                    if hasattr(self, "labels"):
+                        self.labels.update()
+
+            self.view = LabelledView()
             self.view.setBackgroundColor((24, 28, 36))
             self.lay = lay
             lay.addWidget(self.view)
@@ -280,6 +335,7 @@ class View3D(QtWidgets.QWidget):
         for it in self.lines:
             self.view.removeItem(it)
         self.lines = []
+        labels = []
         if show_bands and meas is not None:
             front = float((-z).min()) - c[1] - 0.01 * meas.height
             for n, *_ in BANDS:
@@ -287,12 +343,26 @@ class View3D(QtWidgets.QWidget):
                 if yp is None:
                     continue
                 uu = meas.top - yp / 100 * meas.height - c[2]
+                right = left_end = None
                 for a, b in meas.segments.get(n) or []:
                     xa, xb = meas.col_to_x(a) - c[0], meas.col_to_x(b) - c[0]
                     line = gl.GLLinePlotItem(pos=np.array([[xa, front, uu], [xb, front, uu]], np.float32),
                                              color=(0.24, 0.86, 0.55, 1), width=2, antialias=True)
                     self.view.addItem(line)
                     self.lines.append(line)
+                    right = xb if right is None else max(right, xb)
+                    left_end = xa if left_end is None else min(left_end, xa)
+                if right is not None:
+                    # the row's number, name and width at the end of its line; the feet line
+                    # shares its height with row 21, so its label goes on the left end
+                    label = f"{n} {SHORT.get(n, '')} {meas.widths.get(n, 0):.0f}" + (" ea" if 13 <= n <= 21 else "")
+                    if n == 22:
+                        labels.append(((float(left_end), front, float(uu)), label, "left"))
+                    else:
+                        labels.append(((float(right), front, float(uu)), label))
+        if hasattr(self.view, "labels"):
+            self.view.labels.items = labels
+            self.view.labels.update()
         if self.bones is not None:
             self.view.removeItem(self.bones)
             self.bones = None

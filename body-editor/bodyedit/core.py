@@ -112,6 +112,7 @@ class Session:
             self.base = M.measure(self._m(mverts), mtris, self.frame, weld=mweld, progress=mp)
             pr(0.9, "Smoothing the arm boundary")
             self.measure_arm = self.base.arm_w
+            self.measure_loose = self.base.loose_w
             soft = M.smooth_on_mesh(self.base.arm_w, mtris, len(mweld), iters=4, weld=mweld)
             if px:
                 self.base.arm_w = px.expand(self.base.arm_w)
@@ -269,7 +270,7 @@ class Session:
         heads = self.current_heads if heads is None else heads
         mv = self.measure_pose(verts, heads)
         self.current_meas = M.measure(self._m(mv), self.proxy.tris if self.proxy else self.tris, self.frame,
-                                      arm_w=self.measure_arm, geometric_arms=False, progress=progress)
+                                      arm_w=self.measure_arm, loose_w=getattr(self, "measure_loose", None), geometric_arms=False, progress=progress)
         return self.current_meas
 
     def _m(self, verts):
@@ -316,7 +317,7 @@ class Session:
                     self._proxy_rest = self.proxy.reduce(self.rest)
                     self._proxy_arm = self.proxy.reduce_scalar(self.arm_soft)
                 pv, _ = self.deformer.apply(f, st, pts=self._proxy_rest, pts_arm=self._proxy_arm)
-                meas = M.measure(pv, self.proxy.tris, self.frame, arm_w=self.measure_arm, geometric_arms=False,
+                meas = M.measure(pv, self.proxy.tris, self.frame, arm_w=self.measure_arm, loose_w=getattr(self, "measure_loose", None), geometric_arms=False,
                                  progress=step.sub(0.2, 1.0))
             else:
                 self.preview(f, st)
