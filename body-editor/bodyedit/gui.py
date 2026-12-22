@@ -11,13 +11,15 @@ from PySide6 import QtCore, QtGui, QtWidgets
 from . import __version__, logs
 from .bands import BANDS, PRESET_NAMES, PRESETS, REF_HEIGHT
 from .core import Session
-from .widgets import LogPanel, ProgressOverlay, Worker
+from .widgets import EmptyState, LogPanel, ProgressOverlay, Toast, Worker
 
 GREEN = QtGui.QColor(60, 220, 140)
 ORANGE = QtGui.QColor(240, 150, 60)
 BODY = QtGui.QColor(132, 146, 178)
 ARMS = QtGui.QColor(95, 104, 128)
 BG = QtGui.QColor(24, 28, 36)
+
+MODEL_OWN = "Model's own widths (undo the preset)"
 
 SHORT = {1: "Head", 2: "Cheek", 3: "Neck", 4: "Shoulder", 5: "Bust", 6: "Underbust", 7: "Waist", 8: "Navel",
          9: "Mid-belt", 10: "Hip", 11: "Hip", 12: "Widest hip", 13: "Upper thigh", 14: "Thigh",
@@ -373,11 +375,14 @@ class Window(QtWidgets.QMainWindow):
         row = QtWidgets.QHBoxLayout()
         row.addWidget(QtWidgets.QLabel("Preset"))
         self.preset = QtWidgets.QComboBox()
-        self.preset.addItems(["(current)"] + PRESET_NAMES)
+        self.preset.addItem("Choose a preset to apply…")
+        self.preset.addItem(MODEL_OWN)
+        self.preset.addItems(PRESET_NAMES)
+        self.preset.model().item(0).setEnabled(False)
+        self.preset.setToolTip("Picking a preset sets all 22 target widths from the width map and reshapes "
+                               "the model to them")
+        self.preset.activated.connect(self.preset_picked)
         row.addWidget(self.preset, 1)
-        b = QtWidgets.QPushButton("Load targets")
-        b.clicked.connect(self.load_preset)
-        row.addWidget(b)
         rl.addLayout(row)
 
         self.table = QtWidgets.QTableWidget(len(BANDS), 6)
@@ -436,12 +441,19 @@ class Window(QtWidgets.QMainWindow):
         self.fit_btn.clicked.connect(self.fit)
         btns.addWidget(self.fit_btn)
         reset = QtWidgets.QPushButton("Reset")
+        reset.setToolTip("Back to the model's own widths")
         reset.clicked.connect(self.reset)
+        self.reset_btn = reset
         btns.addWidget(reset)
         rl.addLayout(btns)
 
         split = QtWidgets.QSplitter()
-        split.addWidget(self.tabs)
+        self.empty = EmptyState()
+        self.empty.open_clicked.connect(lambda: self.open_file())
+        self.views = QtWidgets.QStackedWidget()
+        self.views.addWidget(self.empty)
+        self.views.addWidget(self.tabs)
+        split.addWidget(self.views)
         split.addWidget(right)
         split.setStretchFactor(0, 3)
         split.setStretchFactor(1, 2)
@@ -469,6 +481,7 @@ class Window(QtWidgets.QMainWindow):
         tb.addAction(act)
 
         self.overlay = ProgressOverlay(self)  # child of the window, not of the splitter
+        self.toast = Toast(self)
         self.overlay.cancel_clicked.connect(self.cancel_job)
         self.job = None
         self.show_timer = QtCore.QTimer(self)
@@ -485,7 +498,8 @@ class Window(QtWidgets.QMainWindow):
 
     # ------------------------------------------------------------ helpers
     def set_enabled(self, on):
-        for w in (self.act_export, self.act_zip, self.act_rig, self.fit_btn, self.table):
+        for w in (self.act_export, self.act_zip, self.act_rig, self.fit_btn, self.table, self.preset,
+                  self.depth, self.reset_btn):
             w.setEnabled(on)
 
     def resizeEvent(self, e):
@@ -776,8 +790,14 @@ class Window(QtWidgets.QMainWindow):
             why = "Open a model first"
             for a in (self.act_export, self.act_zip, self.act_rig):
                 a.setToolTip(why)
-            self.fit_btn.setToolTip(why)
+            for wdg in (self.fit_btn, self.preset, self.reset_btn, self.table, self.depth):
+                wdg.setToolTip(why)
             return
+        self.preset.setToolTip("Picking a preset sets all 22 target widths from the width map and reshapes "
+                               "the model to them")
+        self.table.setToolTip("")
+        self.depth.setToolTip("How much front-to-back depth scales along with the width (0 = width only)")
+        self.reset_btn.setToolTip("Back to the model's own widths")
         self.act_export.setToolTip("Save the reshaped model" if not busy else "Wait for the current work")
         self.act_zip.setToolTip("A zip to upload on mixamo.com (reshape before rigging)")
         if s.scene.has_skin:
@@ -828,6 +848,7 @@ class Window(QtWidgets.QMainWindow):
 
     def after_load(self):
         s = self.session
+        self.views.setCurrentWidget(self.tabs)
         self.targets = {n: s.base.widths.get(n, 0.0) for n, *_ in BANDS}
         self.fill_table()
         self.set_enabled(True)
@@ -988,17 +1009,34 @@ class Window(QtWidgets.QMainWindow):
             self.session.depth_strength = v / 100
             self.preview()
 
-    def load_preset(self):
-        if not self.session:
+    def preset_picked(self, index):
+        name = self.preset.itemText(index)
+        if index <= 0:
             return
-        name = self.preset.currentText()
+        if not self.session:
+            self.notice("Open a model first", "Open a model first, then pick a preset to reshape it.")
+            self.preset.setCurrentIndex(0)
+            return
+        self.apply_preset(name)
+
+    def apply_preset(self, name):
+        """Set every target from a column of the width map and fit to it."""
+        if not self.session or self.job is not None:
+            return
         logs.log.info("Preset: %s", name)
-        if name == "(current)":
+        if name == MODEL_OWN:
             self.targets = {n: self.session.base.widths.get(n, 0.0) for n, *_ in BANDS}
         else:
             self.targets = {n: float(v) for n, v in PRESETS[name].items()}
+        idx = self.preset.findText(name)
+        if idx >= 0:
+            self.preset.setCurrentIndex(idx)
         self.fill_table()
+        self._applied_name = name
         self.fit()
+
+    def load_preset(self):  # kept for older scripts
+        self.apply_preset(self.preset.currentText())
 
     def factors(self):
         s = self.session
@@ -1054,9 +1092,15 @@ class Window(QtWidgets.QMainWindow):
             self.refresh_views(m)
             off = [n for n, *_ in BANDS if self.targets.get(n) and abs(m.widths.get(n, 0) - self.targets[n]) > 2]
             self.record("fit")
-            self.status.showMessage("All bands within 2 px of their targets" if not off else
-                                    "Close, but bands " + ", ".join(map(str, off)) + " are more than 2 px off",
-                                    10000)
+            msg = ("All 22 bands are within 2 px of their targets" if not off else
+                   "Close: band" + ("s " if len(off) > 1 else " ") + ", ".join(map(str, off))
+                   + " couldn't reach the target within 2 px")
+            self.status.showMessage(msg, 10000)
+            name = getattr(self, "_applied_name", None)
+            self._applied_name = None
+            head = ("Back to the model's own widths" if name == MODEL_OWN else f"Applied {name}") if name \
+                else "Fitted to your targets"
+            self.toast.show_text(f"{head}\n{msg}", warn=bool(off))
 
         def undo():
             s.preview(keep_f, keep_st)
@@ -1070,6 +1114,7 @@ class Window(QtWidgets.QMainWindow):
         if not self.session or self.job is not None:
             return
         self.session.reset()
+        self.preset.setCurrentIndex(0)
         self.targets = {n: self.session.base.widths.get(n, 0.0) for n, *_ in BANDS}
         self.fill_table()
         self.refresh_views(self.session.base)
@@ -1146,13 +1191,13 @@ def run(path=None, screenshot=None):
         def shot():
             try:
                 note("window shown")
+                w.grab().save(screenshot.replace(".png", "_empty.png"))
                 if path:
                     w.open_file(path)
                     w.wait_jobs()
                     note("opened: " + (w.session.scene.summary() if w.session else "FAILED"))
                     if w.session:
-                        w.preset.setCurrentText("VESPRA TUNED")
-                        w.load_preset()
+                        w.apply_preset("VESPRA TUNED")
                         # catch the progress overlay part way through
                         t0 = time.time()
                         while time.time() - t0 < 0.6:
@@ -1163,6 +1208,9 @@ def run(path=None, screenshot=None):
                         w.wait_jobs()
                         note("preset fitted: " + w.status.currentMessage())
                 w.log_dock.show()
+                for _ in range(20):
+                    app.processEvents()
+                    time.sleep(0.01)
                 for i in range(w.tabs.count()):
                     w.tabs.setCurrentIndex(i)
                     for _ in range(5):

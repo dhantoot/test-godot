@@ -336,3 +336,93 @@ class LogPanel(QtWidgets.QWidget):
         except Exception as e:
             logs.log.error("Could not save diagnostics: %s", e)
             QtWidgets.QMessageBox.critical(self, "Could not save diagnostics", str(e))
+
+
+# ================================================================== toast
+class Toast(QtWidgets.QLabel):
+    """A short notice that fades out at the bottom of the window."""
+
+    def __init__(self, parent):
+        super().__init__(parent)
+        self.setAlignment(QtCore.Qt.AlignCenter)
+        self.setWordWrap(True)
+        self.setStyleSheet("QLabel { background: rgba(30,40,36,240); color: rgb(225,245,235);"
+                           " border: 1px solid rgba(60,220,140,150); border-radius: 14px; padding: 10px 22px;"
+                           " font-size: 13px; }")
+        self.effect = QtWidgets.QGraphicsOpacityEffect(self)
+        self.setGraphicsEffect(self.effect)
+        self.anim = QtCore.QPropertyAnimation(self.effect, b"opacity", self)
+        self.anim.finished.connect(self._faded)
+        self.timer = QtCore.QTimer(self)
+        self.timer.setSingleShot(True)
+        self.timer.timeout.connect(self._fade_out)
+        self.hide()
+
+    def show_text(self, text, ms=3500, warn=False):
+        col = "240,179,90" if warn else "60,220,140"
+        self.setStyleSheet(self.styleSheet().split("border:")[0] +
+                           f"border: 1px solid rgba({col},150); border-radius: 14px; padding: 10px 22px;"
+                           " font-size: 13px; }")
+        self.setText(text)
+        self.setMaximumWidth(560)
+        self.adjustSize()
+        self._place()
+        self.anim.stop()
+        self.effect.setOpacity(1.0)
+        self.show()
+        self.raise_()
+        self.timer.start(ms)
+
+    def _place(self):
+        p = self.parent()
+        cw = p.centralWidget() if hasattr(p, "centralWidget") else p
+        g = cw.geometry()
+        self.move(g.x() + (g.width() - self.width()) // 2, g.y() + g.height() - self.height() - 24)
+
+    def _fade_out(self):
+        self.anim.setDuration(600)
+        self.anim.setStartValue(1.0)
+        self.anim.setEndValue(0.0)
+        self.anim.start()
+
+    def _faded(self):
+        if self.effect.opacity() <= 0.01:
+            self.hide()
+
+
+# ============================================================ empty state
+class EmptyState(QtWidgets.QWidget):
+    """What the view shows before a model is open."""
+    open_clicked = QtCore.Signal()
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        lay = QtWidgets.QVBoxLayout(self)
+        lay.addStretch(1)
+        title = QtWidgets.QLabel("Open a model to start")
+        f = title.font()
+        f.setPointSize(18)
+        f.setBold(True)
+        title.setFont(f)
+        title.setAlignment(QtCore.Qt.AlignCenter)
+        lay.addWidget(title)
+        sub = QtWidgets.QLabel("FBX, OBJ or GLB: a Tripo model before Mixamo, or a Mixamo-rigged FBX.\n"
+                               "You can also drop the file on this window.")
+        sub.setAlignment(QtCore.Qt.AlignCenter)
+        sub.setStyleSheet("color: rgb(150,158,172);")
+        lay.addWidget(sub)
+        btn = QtWidgets.QPushButton("Open a model…")
+        btn.setCursor(QtCore.Qt.PointingHandCursor)
+        btn.setStyleSheet("QPushButton { padding: 10px 28px; border-radius: 16px; font-size: 14px;"
+                          " background: rgb(46,160,110); color: white; border: none; }"
+                          "QPushButton:hover { background: rgb(60,190,130); }")
+        btn.clicked.connect(self.open_clicked)
+        lay.addSpacing(14)
+        lay.addWidget(btn, 0, QtCore.Qt.AlignHCenter)
+        steps = QtWidgets.QLabel("Then: pick a preset (or set widths in the table), check the silhouette, "
+                                 "and Export.")
+        steps.setAlignment(QtCore.Qt.AlignCenter)
+        steps.setStyleSheet("color: rgb(120,128,142);")
+        lay.addSpacing(10)
+        lay.addWidget(steps)
+        lay.addStretch(2)
