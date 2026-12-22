@@ -484,8 +484,15 @@ class Session:
                 with open(out, "w", encoding="utf-8", newline="\n") as f:
                     f.write("\n".join(sc.obj_text) + "\n")
             else:
+                # mesh only: Mixamo's Auto-Rigger refuses a file that already has a skeleton
                 out = os.path.join(tmp, base + ".fbx")
-                self.export(out, progress=pr.sub(0.0, 0.8))
+                pr(0.1, "Writing the mesh without its skeleton")
+                sc = S.load(src)
+                sc.set_world_vertices(self.current, getattr(self, "current_jac", None))
+                removed = S.strip_rig(sc.doc)
+                if removed:
+                    log.info("Mixamo zip: took out the skeleton, skin and animation: %s", removed)
+                sc.save(out)
                 files = [out]
             pr(0.85, "Zipping")
             pr.no_cancel()
@@ -496,6 +503,19 @@ class Session:
                     z.write(fp, os.path.basename(fp))
         pr(1.0, "Saved")
         return path
+
+    def skeleton_info(self):
+        """(bone count, where it comes from) for the model as it stands; (0, '') for a plain mesh."""
+        if getattr(self, "rig", None) is not None:
+            return len(self.rig.names), "auto-rig"
+        sc = self.scene
+        n = 0
+        if sc.kind == "fbx" and getattr(sc, "ix", None) is not None:
+            n = sum(1 for o in sc.ix.objs.values()
+                    if o.name == "Model" and S.obj_class(o) in S.RIG_MODEL_CLASSES)
+        if not n and sc.has_skin:
+            n = len(sc.bones)
+        return n, ("in the file" if n else "")
 
     def current_rig_joints(self):
         return self.current_heads

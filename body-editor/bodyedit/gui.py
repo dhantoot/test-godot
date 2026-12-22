@@ -443,6 +443,10 @@ class Window(QtWidgets.QMainWindow):
         self.info = QtWidgets.QLabel("Open an OBJ, FBX or GLB model to start.")
         self.info.setWordWrap(True)
         rl.addWidget(self.info)
+        # whether the model carries a skeleton: Mixamo's Auto-Rigger wants a plain mesh
+        self.rig_badge = QtWidgets.QLabel()
+        self.rig_badge.setVisible(False)
+        rl.addWidget(self.rig_badge)
         self.warn_box = QtWidgets.QLabel()
         self.warn_box.setWordWrap(True)
         self.warn_box.setStyleSheet("QLabel { color: rgb(240,179,90); background: rgba(240,179,90,22);"
@@ -978,9 +982,30 @@ class Window(QtWidgets.QMainWindow):
         if s.base.crotch_pct:
             lines.append(f"Crotch at {s.base.crotch_pct:.1f} % of height.")
         self.info.setText("\n".join(lines))
+        self.update_rig_badge()
         warns = getattr(s, "warnings", [])
         self.warn_box.setVisible(bool(warns))
         self.warn_box.setText("\n".join("⚠ " + w for w in warns))
+
+    def update_rig_badge(self):
+        s = self.session
+        if not s:
+            self.rig_badge.setVisible(False)
+            return
+        n, where = s.skeleton_info()
+        style = ("QLabel {{ background: {bg}; color: #10141c; border-radius: 6px; padding: 5px 9px; "
+                 "font-weight: 600; }}")
+        if n:
+            self.rig_badge.setText(f"Skeleton: {n} bones ({where}). Export keeps it; "
+                                   "Export Mixamo zip leaves it out.")
+            self.rig_badge.setStyleSheet(style.format(bg="#f0a35a"))
+            self.rig_badge.setToolTip("Mixamo's Auto-Rigger can't use a file that already has a skeleton. "
+                                      "Export Mixamo zip always writes the mesh only, so Mixamo can rig it.")
+        else:
+            self.rig_badge.setText("No skeleton: mesh only, ready for Mixamo's Auto-Rigger.")
+            self.rig_badge.setStyleSheet(style.format(bg="#5cd69a"))
+            self.rig_badge.setToolTip("Use Export Mixamo zip and upload the zip on mixamo.com.")
+        self.rig_badge.setVisible(True)
 
     def reload_frame(self, *_):
         if not self.session or self.job is not None:
@@ -1040,12 +1065,18 @@ class Window(QtWidgets.QMainWindow):
             return
         s = self.session
 
+        n_bones, _ = s.skeleton_info()
+
         def done(_):
             self.dirty = False
             self.status.showMessage(f"Saved {path}", 10000)
+            extra = (f"\n\nThe model's skeleton ({n_bones} bones) was left out, so Mixamo's Auto-Rigger "
+                     "gets the mesh only." if n_bones else "")
+            self.toast.show_text(f"Mixamo zip saved: mesh only{', skeleton left out' if n_bones else ''}",
+                                 ms=4000)
             if not self.quiet:
                 QtWidgets.QMessageBox.information(self, "Exported",
-                                                  f"Saved {path}\n\nUpload this zip on mixamo.com.")
+                                                  f"Saved {path}\n\nUpload this zip on mixamo.com.{extra}")
 
         self.run_job("Writing the Mixamo zip", lambda pr: s.export_mixamo_zip(path, progress=pr), done)
 

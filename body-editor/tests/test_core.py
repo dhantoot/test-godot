@@ -236,3 +236,24 @@ def test_touching_legs_stay_whole():
     # the light copy never merges the two strips, though they touch at x = 0
     p = Proxy(verts, tris, target=10)
     assert not np.intersect1d(p.idx[:33], p.idx[33:]).size
+
+
+def test_mixamo_zip_leaves_skeleton_out(tmp_path):
+    """Mixamo's Auto-Rigger refuses a file that already has a skeleton."""
+    import zipfile
+    from bodyedit import scene as S
+    s = core.Session(_dummy(tmp_path))
+    s.autorig()
+    rig_fbx = str(tmp_path / "rig.fbx")
+    s.export(rig_fbx)
+    r = core.Session(rig_fbx)
+    assert r.skeleton_info()[0] == 65
+    z = str(tmp_path / "m.zip")
+    r.export_mixamo_zip(z)
+    names = zipfile.ZipFile(z).namelist()
+    assert names == ["m.fbx"]
+    zipfile.ZipFile(z).extractall(tmp_path / "x")
+    m = core.Session(str(tmp_path / "x" / "m.fbx"))
+    assert m.skeleton_info() == (0, "")
+    assert not m.scene.has_skin
+    assert len(m.rest) == len(r.rest)

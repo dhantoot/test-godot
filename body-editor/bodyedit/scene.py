@@ -94,7 +94,15 @@ class Scene:
         _, n = self.offsets()
         t = sum(len(p.tris) for p in self.parts)
         s = f"{os.path.basename(self.path)}: {len(self.parts)} mesh(es), {n:,} vertices, {t:,} triangles"
-        s += f", rig with {len(self.bones)} bones" if self.has_skin else ", no rig"
+        limbs = 0
+        if self.kind == "fbx" and getattr(self, "ix", None) is not None:
+            limbs = sum(1 for o in self.ix.objs.values() if o.name == "Model" and obj_class(o) in RIG_MODEL_CLASSES)
+        if self.has_skin:
+            s += f", rig with {max(limbs, len(self.bones))} bones ({len(self.bones)} move the skin)"
+        elif limbs:
+            s += f", skeleton with {limbs} bones (no skin)"
+        else:
+            s += ", no rig"
         return s
 
     def arm_weight(self):
@@ -604,3 +612,98 @@ def load(path) -> Scene:
         gltf_io.load_into(sc, path)
         return sc
     raise ValueError("Open an .obj, .fbx or .glb file")
+
+
+RIG_MODEL_CLASSES = ("LimbNode", "Limb", "Root")
+RIG_OBJECTS = ("Deformer", "Pose", "AnimationStack", "AnimationLayer", "AnimationCurveNode", "AnimationCurve")
+
+
+def strip_rig(doc) -> dict:
+    """Take the skeleton, skin, bind poses and animation out of an FBX
+    document, leaving the mesh, its materials and textures. Mixamo's
+    Auto-Rigger refuses a file that already has a skeleton it can't map.
+    Returns counts of what was removed."""
+    ix = FBXIndex(doc)
+    remove = set()
+    for oid, n in ix.objs.items():
+        cls = obj_class(n)
+        if n.name in RIG_OBJECTS:
+            if n.name == "Deformer" and cls not in ("Skin", "Cluster"):
+                continue   # blend shapes stay
+            remove.add(oid)
+        elif n.name == "Model" and cls in RIG_MODEL_CLASSES:
+            remove.add(oid)
+        elif n.name == "NodeAttribute" and cls in RIG_MODEL_CLASSES:
+            remove.add(oid)
+    # empty helpers (Null) that only hold the skeleton go too; ones above a mesh stay
+    has_mesh = {}
+
+    def holds_mesh(oid):
+        if oid in has_mesh:
+            return has_mesh[oid]
+        has_mesh[oid] = False
+        n = ix.objs.get(oid)
+        res = n is not None and n.name == "Model" and obj_class(n) == "Mesh"
+        if not res:
+            for cid, kind, prop in ix.children_of.get(oid, []):
+                c = ix.objs.get(cid)
+                if c is not None and c.name == "Model" and holds_mesh(cid):
+                    res = True
+                    break
+        has_mesh[oid] = res
+        return res
+
+    for oid, n in ix.objs.items():
+        if n.name == "Model" and obj_class(n) == "Null" and not holds_mesh(oid):
+            kids = [cid for cid, *_ in ix.children_of.get(oid, []) if ix.objs.get(cid) is not None
+                    and ix.objs[cid].name == "Model"]
+            if kids and all(k in remove for k in kids):
+                remove.add(oid)
+                for cid, *_ in ix.children_of.get(oid, []):
+                    c = ix.objs.get(cid)
+                    if c is not None and c.name == "NodeAttribute":
+                        remove.add(cid)
+    # attributes of removed models
+    for oid in list(remove):
+        n = ix.objs.get(oid)
+        if n is not None and n.name == "Model":
+            for cid, *_ in ix.children_of.get(oid, []):
+                c = ix.objs.get(cid)
+                if c is not None and c.name == "NodeAttribute":
+                    remove.add(cid)
+    counts = {}
+    objs = doc.objects()
+    keep = []
+    for c in objs.children:
+        if c.props and c.props[0].get() in remove:
+            counts[c.name] = counts.get(c.name, 0) + 1
+        else:
+            keep.append(c)
+    objs.children = keep
+    conns = doc.connections()
+    if conns is not None:
+        kept = []
+        for c in conns.children:
+            v = c.prop_values()
+            if len(v) >= 3 and (v[1] in remove or v[2] in remove):
+                continue
+            kept.append(c)
+        conns.children = kept
+    # take animation takes out too, and fix the object counts
+    takes = doc.root.find("Takes")
+    if takes is not None:
+        takes.children = [c for c in takes.children if c.name != "Take"]
+    d = doc.root.find("Definitions")
+    if d is not None:
+        total = 0
+        for ot in d.find_all("ObjectType"):
+            name = ot.props[0].get()
+            cnt = ot.find("Count")
+            if cnt is not None and name in counts:
+                cnt.props[0].value = max(0, int(cnt.props[0].value) - counts[name])
+            if cnt is not None:
+                total += int(cnt.props[0].value)
+        c = d.find("Count")
+        if c is not None:
+            c.props[0].value = total
+    return counts
