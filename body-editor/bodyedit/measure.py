@@ -69,8 +69,23 @@ def choose_frame(verts, up_hint=None, up_sign=1, override=None):
 
 
 # ------------------------------------------------------------- raster
+RASTER_CHUNK = 150_000
+
+
 def rasterize(px, tris, shape):
-    """Fill triangles given in pixel coordinates (col, row). Returns bool mask."""
+    """Fill triangles given in pixel coordinates (col, row). Returns bool mask.
+    Big meshes go in batches (less memory, and Cancel can stop between them)."""
+    if len(tris) > RASTER_CHUNK:
+        from .progress import checkpoint
+        out = np.zeros(shape, bool)
+        for i in range(0, len(tris), RASTER_CHUNK):
+            checkpoint()
+            out |= _rasterize(px, tris[i:i + RASTER_CHUNK], shape)
+        return out
+    return _rasterize(px, tris, shape)
+
+
+def _rasterize(px, tris, shape):
     h, w = shape
     if len(tris) == 0:
         return np.zeros(shape, bool)
@@ -130,7 +145,14 @@ def weld_index(verts):
         return np.zeros(0, np.int64)
     tol = 1e-6 * max(float(np.ptp(verts, axis=0).max()), 1e-9)
     key = np.round(verts / tol).astype(np.int64)
-    _, inv = np.unique(key, axis=0, return_inverse=True)
+    key -= key.min(0)
+    span = key.max(0) + 1
+    if float(span[0]) * float(span[1]) * float(span[2]) < 9e18:
+        # one number per position: a plain sort, which lets the window keep drawing meanwhile
+        flat = (key[:, 0] * span[1] + key[:, 1]) * span[2] + key[:, 2]
+        _, inv = np.unique(flat, return_inverse=True)
+    else:   # pragma: no cover - only for absurd value ranges
+        _, inv = np.unique(key, axis=0, return_inverse=True)
     return inv.reshape(-1)
 
 

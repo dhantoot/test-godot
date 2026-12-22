@@ -135,9 +135,12 @@ class Deformer:
             t = (self.m.top - u) * self.m.k / REF_HEIGHT
             arm = np.zeros(len(pts)) if pts_arm is None else pts_arm
             side_w = smoothstep(-0.01 * self.m.height, 0.01 * self.m.height, x - self.cx)
+        from .progress import checkpoint
+        checkpoint()
         (tk, sk), (lk, ls) = self.knots(factors)
         s_t = pchip(tk, sk, t)
         s_l = pchip(lk, ls, t)
+        checkpoint()
         b = smoothstep(T12, T13, t)
         cx = self.cx
         x_torso = cx + (x - cx) * s_t
@@ -150,6 +153,7 @@ class Deformer:
         x_body = (1 - b) * x_torso + b * x_leg
         s_eff = (1 - b) * s_t + b * s_l
         sd = 1 + self.depth_strength * (s_eff - 1)
+        checkpoint()
         zc = np.interp(t, self.zc_t, self.zc)
         z_body = zc + (z - zc) * sd
         # arms: shift with their shoulder
@@ -167,6 +171,7 @@ class Deformer:
             sel = (x - cx) * side > 0
             shift[sel] = d
         x_arm = x + shift
+        checkpoint()
         xn = (1 - arm) * x_body + arm * x_arm
         zn = (1 - arm) * z_body + arm * z
         new = self.frame.join(xn, u, zn)

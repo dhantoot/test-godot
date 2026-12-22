@@ -1,11 +1,13 @@
 """Progress reporting and safe cancelling for long work."""
 from __future__ import annotations
 
+import threading
 import time
 
 
-class Cancelled(Exception):
-    pass
+class Cancelled(BaseException):
+    """Raised at a progress checkpoint after Cancel. A BaseException, so code that
+    guards against ordinary errors with `except Exception` can't swallow it."""
 
 
 class Progress:
@@ -59,6 +61,24 @@ class Progress:
 
 
 NULL = Progress()
+
+_local = threading.local()
+
+
+def set_current(p):
+    """The job's progress for this thread, so deep code can check for Cancel."""
+    _local.p = p
+
+
+def checkpoint():
+    """Stop here if Cancel was pressed. Cheap: call it inside long loops and between
+    heavy steps, even in code that gets no progress object."""
+    p = getattr(_local, "p", None)
+    if p is None:
+        return
+    root = p.root()
+    if root.cancellable and root.cancelled is not None and root.cancelled():
+        raise Cancelled()
 
 
 def ensure(p):

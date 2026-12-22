@@ -1539,7 +1539,9 @@ class Window(QtWidgets.QMainWindow):
             self.toast.show_text(f"{head}\n{msg}", warn=bool(off), ms=5000 if clamped else 3500)
 
         def undo():
-            s.preview(keep_f, keep_st)
+            # back to the shape before the fit; on a dense model only the light copy is
+            # reshaped here (the full mesh follows when it's needed), so the window never stalls
+            s.preview_fast(keep_f, keep_st)
             self.v3d.show_model(s, s.view_verts(), None, show_bands=False)
             self.pending_measure = True
 

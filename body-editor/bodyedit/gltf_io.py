@@ -67,10 +67,15 @@ class GLB:
         acc, dtype, nc, stride, start = self._view(acc_i)
         if dtype != np.float32:
             raise ValueError("Only float positions can be edited")
-        vals = np.asarray(values, dtype=np.float32).reshape(-1, nc)
-        for i in range(len(vals)):
-            o = start + i * stride
-            self.bin[o:o + 4 * nc] = vals[i].tobytes()
+        vals = np.ascontiguousarray(np.asarray(values, dtype=np.float32).reshape(-1, nc))
+        n = len(vals)
+        if n:
+            if not isinstance(self.bin, bytearray):
+                self.bin = bytearray(self.bin)
+            buf = np.frombuffer(self.bin, dtype=np.uint8)
+            rows = np.lib.stride_tricks.as_strided(buf[start:], shape=(n, 4 * nc), strides=(stride, 1),
+                                                   writeable=True)
+            rows[:] = vals.view(np.uint8).reshape(n, 4 * nc)
         if acc["type"] == "VEC3" and len(vals):
             acc["min"] = [float(v) for v in vals.min(0)]
             acc["max"] = [float(v) for v in vals.max(0)]
@@ -172,57 +177,66 @@ def set_part(sc, part, local, jac_local=None):
         g.write(nacc, new)
 
 
+def _write_rows(f, fmt, arr, chunk=40000):
+    """Write rows of numbers with one format line each, in chunks (fast, and Cancel can stop it)."""
+    from .progress import checkpoint
+    arr = np.asarray(arr)
+    for i in range(0, len(arr), chunk):
+        part = arr[i:i + chunk]
+        f.write((fmt * len(part)) % tuple(part.ravel().tolist()))
+        checkpoint()
+
+
 def write_obj(sc, path):
     """OBJ (+ .mtl and base-colour textures) from a GLB, e.g. for Mixamo."""
+    from .progress import checkpoint
     g = sc.glb
     base = os.path.splitext(path)[0]
     folder = os.path.dirname(os.path.abspath(path))
     mtl_name = os.path.basename(base) + ".mtl"
-    lines = [f"mtllib {mtl_name}"]
     mtl = []
     vbase, tbase = 1, 1
     written = {}
-    for k, p in enumerate(sc.parts):
-        prim = p.glb_prim
-        w = p.world
-        lines.append(f"o part{k}")
-        for v in w:
-            lines.append("v %.6f %.6f %.6f" % tuple(v))
-        uv = None
-        if "TEXCOORD_0" in prim["attributes"]:
-            uv = g.read(prim["attributes"]["TEXCOORD_0"])
-            for t in uv:
-                lines.append("vt %.6f %.6f" % (t[0], 1.0 - t[1]))
-        mi = prim.get("material")
-        mname = f"mat{mi if mi is not None else 'default'}"
-        if mname not in written:
-            written[mname] = True
-            mtl.append(f"newmtl {mname}")
-            mtl.append("Kd 0.8 0.8 0.8")
-            if mi is not None:
-                pbr = g.json["materials"][mi].get("pbrMetallicRoughness", {})
-                bct = pbr.get("baseColorTexture")
-                if bct is not None:
-                    data, mime = g.image_bytes(bct["index"])
-                    if data:
-                        ext = ".jpg" if mime and "jpeg" in mime else ".png"
-                        tname = f"{os.path.basename(base)}_{mname}{ext}"
-                        with open(os.path.join(folder, tname), "wb") as f:
-                            f.write(data)
-                        mtl.append(f"map_Kd {tname}")
-        lines.append(f"usemtl {mname}")
-        for tri in p.tris:
-            a = tri + vbase
-            if uv is not None:
-                b = tri + tbase
-                lines.append(f"f {a[0]}/{b[0]} {a[1]}/{b[1]} {a[2]}/{b[2]}")
-            else:
-                lines.append(f"f {a[0]} {a[1]} {a[2]}")
-        vbase += len(w)
-        if uv is not None:
-            tbase += len(uv)
     with open(path, "w", encoding="utf-8", newline="\n") as f:
-        f.write("\n".join(lines) + "\n")
+        f.write(f"mtllib {mtl_name}\n")
+        for k, p in enumerate(sc.parts):
+            checkpoint()
+            prim = p.glb_prim
+            w = np.asarray(p.world, float)
+            f.write(f"o part{k}\n")
+            _write_rows(f, "v %.6f %.6f %.6f\n", w)
+            uv = None
+            if "TEXCOORD_0" in prim["attributes"]:
+                uv = np.asarray(g.read(prim["attributes"]["TEXCOORD_0"]), float)
+                _write_rows(f, "vt %.6f %.6f\n", np.stack([uv[:, 0], 1.0 - uv[:, 1]], 1))
+            mi = prim.get("material")
+            mname = f"mat{mi if mi is not None else 'default'}"
+            if mname not in written:
+                written[mname] = True
+                mtl.append(f"newmtl {mname}")
+                mtl.append("Kd 0.8 0.8 0.8")
+                if mi is not None:
+                    pbr = g.json["materials"][mi].get("pbrMetallicRoughness", {})
+                    bct = pbr.get("baseColorTexture")
+                    if bct is not None:
+                        data, mime = g.image_bytes(bct["index"])
+                        if data:
+                            ext = ".jpg" if mime and "jpeg" in mime else ".png"
+                            tname = f"{os.path.basename(base)}_{mname}{ext}"
+                            with open(os.path.join(folder, tname), "wb") as tf:
+                                tf.write(data)
+                            mtl.append(f"map_Kd {tname}")
+            f.write(f"usemtl {mname}\n")
+            a = np.asarray(p.tris, np.int64) + vbase
+            if uv is not None:
+                b = np.asarray(p.tris, np.int64) + tbase
+                _write_rows(f, "f %d/%d %d/%d %d/%d\n", np.stack([a[:, 0], b[:, 0], a[:, 1], b[:, 1],
+                                                                    a[:, 2], b[:, 2]], 1))
+            else:
+                _write_rows(f, "f %d %d %d\n", a)
+            vbase += len(w)
+            if uv is not None:
+                tbase += len(uv)
     with open(os.path.join(folder, mtl_name), "w", encoding="utf-8", newline="\n") as f:
         f.write("\n".join(mtl) + "\n")
     return path

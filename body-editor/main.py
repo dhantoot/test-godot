@@ -39,8 +39,15 @@ def selftest(report):
             lp = lowpoly.make_lowpoly(s3, os.path.join(tmp, "dummy_lowpoly.glb"), target=1500, tex_size=256)
             res["lowpoly_triangles"] = lp["triangles"]
             res["lowpoly_reopened"] = len(core.Session(lp["path"]).tris)
+            # the child process Compress uses for big meshes (must work in the frozen exe)
+            import numpy as np
+            from bodyedit.progress import Progress
+            v2, f2 = lowpoly._simplify_in_child(s3.rest.astype(np.float32), s3.tris.astype(np.int32), 0.5,
+                                                Progress())
+            res["child_simplify_triangles"] = int(len(f2))
             ok = (all(abs(a - b_) <= 1.5 for a, b_ in res["fit"].values()) and res["fbx_bones"] > 20
-                  and 0 < res["lowpoly_triangles"] <= 1600)
+                  and 0 < res["lowpoly_triangles"] <= 1600
+                  and res.get("child_simplify_triangles", 0) > 0)
             res["ok"] = bool(ok)
         try:
             from PySide6 import QtWidgets  # noqa: F401
@@ -101,4 +108,6 @@ def main(argv=None):
 
 
 if __name__ == "__main__":
+    import multiprocessing
+    multiprocessing.freeze_support()   # Compress runs its simplifier in a child process
     sys.exit(main())

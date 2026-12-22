@@ -494,13 +494,32 @@ class Session:
                     log.info("Mixamo zip: took out the skeleton, skin and animation: %s", removed)
                 sc.save(out)
                 files = [out]
-            pr(0.85, "Zipping")
-            pr.no_cancel()
+            pr(0.75, "Zipping")
+            total = sum(os.path.getsize(fp) for fp in files) or 1
             for fp in files:
                 log.info("  zip <- %s (%d bytes)", os.path.basename(fp), os.path.getsize(fp))
-            with zipfile.ZipFile(path, "w", zipfile.ZIP_DEFLATED) as z:
-                for fp in files:
-                    z.write(fp, os.path.basename(fp))
+            # written next to the target first, so a cancel or a crash never leaves half a zip
+            part = path + ".part"
+            done = 0
+            try:
+                with zipfile.ZipFile(part, "w", zipfile.ZIP_DEFLATED, compresslevel=5) as z:
+                    for fp in files:
+                        with open(fp, "rb") as src_f, z.open(os.path.basename(fp), "w", force_zip64=True) as dst:
+                            while True:
+                                chunk = src_f.read(4 << 20)
+                                if not chunk:
+                                    break
+                                dst.write(chunk)
+                                done += len(chunk)
+                                pr(0.75 + 0.24 * done / total, "Zipping")
+                pr.no_cancel()
+                os.replace(part, path)
+            finally:
+                if os.path.exists(part):
+                    try:
+                        os.remove(part)
+                    except OSError:
+                        pass
         pr(1.0, "Saved")
         return path
 

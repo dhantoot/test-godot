@@ -320,3 +320,27 @@ def test_label_spread_keeps_order_and_gap():
     assert all(b - a >= 10 - 1e-9 for a, b in zip(out, out[1:]))
     assert abs(out[-1] - 400) < 1e-9              # a lone label stays put
     assert all(5 - 1e-9 <= o <= 495 + 1e-9 for o in out)
+
+
+def test_cancel_leaves_no_half_files(tmp_path):
+    from bodyedit.progress import Cancelled, Progress, set_current
+    s = core.Session(_dummy(tmp_path))
+    s.solve({12: s.base.widths[12] * 1.05})
+    flag = {"on": False}
+
+    def cb(frac, text):
+        if text and "Zipping" in text:
+            flag["on"] = True          # press Cancel while zipping
+    pr = Progress(callback=cb, cancelled=lambda: flag["on"])
+    set_current(pr)
+    out = tmp_path / "m.zip"
+    try:
+        s.export_mixamo_zip(str(out), progress=pr)
+        assert False, "should have stopped"
+    except Cancelled:
+        pass
+    finally:
+        set_current(None)
+    assert not out.exists() and not (tmp_path / "m.zip.part").exists()
+    # a cancelled job is not an ordinary error, so `except Exception` can't swallow it
+    assert not issubclass(Cancelled, Exception)

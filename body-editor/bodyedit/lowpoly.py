@@ -20,7 +20,7 @@ import zlib
 import numpy as np
 
 from . import logs
-from .progress import ensure
+from .progress import Cancelled, checkpoint, ensure
 
 log = logs.log
 
@@ -117,9 +117,79 @@ def simplify(verts, tris, target, progress=None):
         return pts.astype(float), f.astype(np.int64)
     pr(0.1, f"Simplifying {len(f):,} triangles to about {target:,}")
     reduction = 1.0 - target / len(f)
-    v2, f2 = fast_simplification.simplify(pts, f, target_reduction=reduction, agg=7)
+    v2 = f2 = None
+    if len(f) > CHILD_ABOVE:
+        try:
+            v2, f2 = _simplify_in_child(pts, f, reduction, pr)
+        except Cancelled:
+            raise
+        except Exception as e:   # no child process here: do it in this thread instead
+            log.warning("Simplifying in a separate process didn't work (%s); doing it here", e)
+    if v2 is None:
+        v2, f2 = fast_simplification.simplify(pts, f, target_reduction=reduction, agg=7)
     pr(1.0)
     return clean(np.asarray(v2, float), np.asarray(f2, np.int64))
+
+
+CHILD_ABOVE = 200_000   # triangles: simplify bigger meshes in a child process
+
+
+def _simplify_child(conn):
+    try:
+        pts, f, reduction = conn.recv()
+        import fast_simplification
+        v2, f2 = fast_simplification.simplify(pts, f, target_reduction=reduction, agg=7)
+        msg = ("ok", np.asarray(v2, np.float32), np.asarray(f2, np.int64))
+    except BaseException as e:   # noqa: BLE001 - report anything to the parent
+        msg = ("error", f"{e.__class__.__name__}: {e}", None)
+    try:
+        conn.send(msg)
+    except OSError:              # the parent stopped listening (Cancel): nothing to do
+        pass
+    finally:
+        conn.close()
+
+
+def _simplify_in_child(pts, f, reduction, pr):
+    """The simplifier is one long native call that can't be interrupted and holds the
+    interpreter, so the window would freeze and Cancel would wait. In a child process
+    the window keeps drawing, and Cancel ends the child at once."""
+    import multiprocessing as mp
+    import time
+    import threading
+    ctx = mp.get_context("spawn")
+    parent, child = ctx.Pipe(duplex=True)
+    proc = ctx.Process(target=_simplify_child, args=(child,), daemon=True)
+    proc.start()
+    child.close()
+
+    def feed():   # the mesh goes over in the background, so Cancel works meanwhile
+        try:
+            parent.send((pts, f, reduction))
+        except OSError:
+            pass
+    threading.Thread(target=feed, daemon=True, name="simplify-feed").start()
+    t0 = time.perf_counter()
+    try:
+        while True:
+            checkpoint()
+            if parent.poll(0.1):
+                kind, a, b = parent.recv()
+                if kind != "ok":
+                    raise RuntimeError(a)
+                return a, b
+            if not proc.is_alive() and not parent.poll(0.2):
+                raise RuntimeError(f"the simplifying process ended early (code {proc.exitcode})")
+            pr(None, f"Simplifying {len(f):,} triangles to about {int(round(len(f) * (1 - reduction))):,} "
+                     f"({int(time.perf_counter() - t0)} s)")
+    except BaseException:
+        proc.terminate()      # Cancel or an error: end the child now
+        raise
+    finally:
+        parent.close()
+        proc.join(timeout=5)
+        if proc.is_alive():
+            proc.kill()
 
 
 def clean(v, f):

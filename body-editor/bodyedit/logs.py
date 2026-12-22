@@ -176,7 +176,7 @@ def step(name, **fields):
     log.info("> %s%s", name, extra)
     try:
         yield
-    except Exception as e:
+    except BaseException as e:
         if e.__class__.__name__ == "UserError":
             log.warning("x %s stopped after %.2f s: %s", name, time.perf_counter() - t0, e)
         elif e.__class__.__name__ == "Cancelled":

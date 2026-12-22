@@ -46,6 +46,8 @@ class Worker(QtCore.QThread):
         import threading
         threading.current_thread().name = f"job:{self.title}"
         pr = Progress(callback=self._emit, cancelled=lambda: self._cancel)
+        from .progress import set_current
+        set_current(pr)
         t0 = time.perf_counter()
         try:
             result = self.fn(pr)
@@ -65,6 +67,8 @@ class Worker(QtCore.QThread):
             (logs.log.warning if user else logs.log.error)(
                 "job %r stopped after %.2f s: %s\n%s", self.title, time.perf_counter() - t0, e, tb)
             self.failed.emit(str(e) or e.__class__.__name__, tb, user)
+        finally:
+            set_current(None)
 
 
 # ========================================================= progress overlay
@@ -183,6 +187,7 @@ class ProgressOverlay(QtWidgets.QWidget):
         self.cancel_btn.clicked.connect(self._cancel)
         lay.addWidget(self.cancel_btn, 0, QtCore.Qt.AlignHCenter)
         self.t0 = 0.0
+        self.cancel_at = None
         self.clock = QtCore.QTimer(self)
         self.clock.timeout.connect(self._tick)
         self.fade = 0.0
@@ -196,6 +201,7 @@ class ProgressOverlay(QtWidgets.QWidget):
         self.cancel_btn.setText("Cancel")
         self.cancel_btn.setVisible(cancellable)
         self.t0 = time.perf_counter()
+        self.cancel_at = None
         self._tick()
         self.clock.start(250)
         self.raise_()
@@ -216,11 +222,17 @@ class ProgressOverlay(QtWidgets.QWidget):
     def _cancel(self):
         self.cancel_btn.setEnabled(False)
         self.cancel_btn.setText("Cancelling…")
+        self.cancel_at = time.perf_counter()
         self.cancel_clicked.emit()
 
     def _tick(self):
         s = int(time.perf_counter() - self.t0)
-        self.elapsed.setText(f"{s // 60}:{s % 60:02d} elapsed")
+        text = f"{s // 60}:{s % 60:02d} elapsed"
+        if self.cancel_at is not None:
+            w = time.perf_counter() - self.cancel_at
+            if w > 3:
+                text += f"  ·  stopping at the next safe point ({int(w)} s)"
+        self.elapsed.setText(text)
 
     def resizeEvent(self, e):
         self.card.adjustSize()

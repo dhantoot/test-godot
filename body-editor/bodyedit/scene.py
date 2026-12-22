@@ -118,8 +118,10 @@ class Scene:
     def set_world_vertices(self, world, normal_mats=None):
         """Store new world positions. normal_mats: optional (N,3,3) world
         Jacobians used to keep the stored normals pointing the right way."""
+        from .progress import checkpoint
         offs, _ = self.offsets()
         for p, o in zip(self.parts, offs):
+            checkpoint()
             n = len(p.local)
             inv = np.linalg.inv(p.matrix)
             p.local = xform.apply(inv, world[o:o + n])
@@ -136,8 +138,10 @@ class Scene:
                     jl = np.linalg.inv(a)[None] @ jac @ a[None]
                 gltf_io.set_part(self, p, p.local, jl)
             elif self.kind == "obj":
-                for li, v in zip(p.obj_lines, p.local):
+                for k, (li, v) in enumerate(zip(p.obj_lines, p.local)):
                     self.obj_text[li] = "v %.6f %.6f %.6f" % tuple(v) + _obj_tail(self.obj_text[li])
+                    if k % 50000 == 0:
+                        checkpoint()
 
     def move_bones(self, new_heads):
         """Move skinned joints to new world positions (rotations kept) and
@@ -517,9 +521,12 @@ def load_obj(path) -> Scene:
         text = f.read().splitlines()
     sc = Scene()
     sc.path, sc.kind, sc.obj_text = path, "obj", text
+    from .progress import checkpoint
     verts, vlines = [], []
     faces = []
     for li, line in enumerate(text):
+        if li % 100000 == 0:
+            checkpoint()
         if line.startswith("v "):
             p = line.split()
             verts.append([float(p[1]), float(p[2]), float(p[3])])
@@ -541,8 +548,11 @@ def load_obj(path) -> Scene:
 def obj_details(sc: Scene):
     """UVs, normals and polygons of an OBJ, for converting it to FBX."""
     uvs, normals, polys, mats, mat_names = [], [], [], [], []
+    from .progress import checkpoint
     current = 0
-    for line in sc.obj_text:
+    for li, line in enumerate(sc.obj_text):
+        if li % 100000 == 0:
+            checkpoint()
         if line.startswith("vt "):
             p = line.split()
             uvs.append([float(p[1]), float(p[2]) if len(p) > 2 else 0.0])
@@ -586,12 +596,15 @@ def obj_details(sc: Scene):
 
 
 def _write_obj_from_fbx(sc: Scene, path):
+    from .progress import checkpoint
     lines = ["# Written by Body Shape Editor"]
     base = 1
     for p in sc.parts:
         lines.append(f"o {re.sub(r'[^A-Za-z0-9_.-]', '_', p.name) or 'mesh'}")
+        checkpoint()
         for v in p.world:
             lines.append("v %.6f %.6f %.6f" % tuple(v))
+        checkpoint()
         for t in p.tris:
             lines.append("f %d %d %d" % tuple(t + base))
         base += len(p.local)
