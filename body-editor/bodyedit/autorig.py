@@ -52,6 +52,72 @@ def _mirror_share(x, u, z, cx, H, tol=0.003):
     return float(np.isfinite(d).mean())
 
 
+def _hand_score(J, side, info):
+    """How believable a hand's finger joints are: found in the mesh beats the template,
+    and every finger should run outward from the wrist without folding back on itself."""
+    from .mixamo_skeleton import FINGERS
+    hand = J[side + "Hand"][1]
+    fore = J[side + "ForeArm"][1]
+    d = hand - fore
+    d = d / max(np.linalg.norm(d), 1e-12)
+    score = 0.0
+    if info.get("mode") == "detected":
+        score += 4
+    score += 0.5 * info.get("fingers_found", 0)
+    if info.get("thumb") == "detected":
+        score += 1
+    for f in FINGERS:
+        pts = [hand] + [J[f"{side}Hand{f}{k}"][1] for k in (1, 2, 3, 4)]
+        seg = np.diff(np.array(pts), axis=0)
+        ln = np.linalg.norm(seg, axis=1)
+        if (ln[1:] < 1e-9).any():
+            score -= 3
+            continue
+        u_ = seg[1:] / ln[1:, None]
+        bends = (u_[1:] * u_[:-1]).sum(1)
+        score -= 2 * float((bends < 0.3).sum())            # a finger joint folding back
+        if f != "Thumb" and (seg[1:] @ d < 0).any():
+            score -= 2                                    # a finger pointing back up the arm
+    return score
+
+
+def _match_hands(J, finger_info, hand_labels, cx, H):
+    """When the arms are posed alike, both hands get the same finger layout: the better
+    hand's fingers, mirrored onto the other hand (turned to its forearm), so one badly
+    read hand doesn't end up with tangled finger bones."""
+    from .mixamo_skeleton import FINGERS, align
+    if not all(k in J for k in ("LeftHand", "RightHand", "LeftForeArm", "RightForeArm")):
+        return hand_labels
+    mir = np.array([-1.0, 1.0, 1.0])
+
+    def m(p):
+        return (p - np.array([cx, 0, 0])) * mir + np.array([cx, 0, 0])
+    lh, rh = J["LeftHand"][1], J["RightHand"][1]
+    if np.linalg.norm(lh - m(rh)) > 0.04 * H:
+        return hand_labels            # the arms are posed differently: keep each hand as found
+    sl = _hand_score(J, "Left", finger_info.get("Left", {}))
+    sr = _hand_score(J, "Right", finger_info.get("Right", {}))
+    if abs(sl - sr) < 1e-9:
+        return hand_labels
+    good, bad = ("Left", "Right") if sl > sr else ("Right", "Left")
+    gh, bh = J[good + "Hand"][1], J[bad + "Hand"][1]
+    gd = m(gh) - m(J[good + "ForeArm"][1])
+    bd = bh - J[bad + "ForeArm"][1]
+    rot = align(gd / max(np.linalg.norm(gd), 1e-12), bd / max(np.linalg.norm(bd), 1e-12))
+    for f in FINGERS:
+        for k in (1, 2, 3, 4):
+            off = m(J[f"{good}Hand{f}{k}"][1]) - m(gh)
+            J[f"{bad}Hand{f}{k}"][1][:] = bh + rot @ off
+    finger_info[bad] = dict(finger_info.get(bad, {}), mode="mirrored", from_hand=good)
+    from . import logs
+    logs.log.info("Auto-rig: the %s hand's fingers read better (score %.1f vs %.1f); mirrored them onto the "
+                  "%s hand", good.lower(), max(sl, sr), min(sl, sr), bad.lower())
+    # the other hand's finger labels came from its own reading: let distance decide instead
+    base = 0 if bad == "Left" else 10
+    hand_labels = np.where((hand_labels >= base) & (hand_labels < base + 5), -1, hand_labels)
+    return hand_labels
+
+
 def _symmetrize_joints(J, x, u, z, cx, H, left_sign):
     """On a left-right symmetric mesh the joints are symmetric too: average each left
     joint with its mirrored right partner, so both hands and arms match exactly."""
@@ -274,6 +340,7 @@ def build(session, progress=None) -> Rig:
         put(sname + "ToeBase", sname + "Foot", 0.985, leg_x(0.985, side), ankle_z + 0.6 * fwd)
         put(sname + "Toe_End", sname + "ToeBase", 0.995, leg_x(0.99, side), ankle_z + 0.95 * fwd, leaf=True)
 
+    hand_labels = _match_hands(J, finger_info, hand_labels, cx, H)
     _symmetrize_joints(J, x, u, z, cx, H, left_sign)
 
     names = order
