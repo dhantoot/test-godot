@@ -1,0 +1,6 @@
+window shown
+opened: dummy.obj: 1 mesh(es), 1,506 vertices, 2,976 triangles, no rig
+progress overlay shown: True
+preset fitted: All 22 bands are within 2 px of their targets
+saved tab 0
+saved tab 1
