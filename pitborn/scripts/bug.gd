@@ -533,4 +533,9 @@ func _draw_spider(canvas: CanvasItem, xf: Transform2D, alpha: float) -> void:
 
 func _ellipse(canvas: CanvasItem, xf: Transform2D, center: Vector2, radii: Vector2, col: Color) -> void:
 	canvas.draw_set_transform_matrix(xf * Transform2D(0.0, radii, 0.0, center))
-	canvas.draw_circle(Vector2.ZERO, 1.0, col)
+	# a darker lower rim and a glossy highlight make the shapes read as round
+	var rim: Color = col.darkened(0.3)
+	rim.a = col.a
+	canvas.draw_circle(Vector2.ZERO, 1.0, rim)
+	canvas.draw_circle(Vector2(0.0, -0.12), 0.86, col)
+	canvas.draw_circle(Vector2(-0.25, -0.4), 0.3, Color(1, 1, 1, 0.22 * col.a))

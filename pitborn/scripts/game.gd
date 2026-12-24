@@ -10,6 +10,7 @@ const Perks = preload("res://scripts/perks.gd")
 const Hud = preload("res://scripts/hud.gd")
 const Audio = preload("res://scripts/audio.gd")
 const Settings = preload("res://scripts/settings.gd")
+const Backdrop = preload("res://scripts/backdrop.gd")
 
 # --- Tuning -------------------------------------------------------------
 const MAX_HP := 5
@@ -106,10 +107,17 @@ var bird_cooldown: float = 0.0
 var shake: float = 0.0
 var antenna_glow: float = 0.0
 var damage_flash: float = 0.0
-var pebbles: Array = []
-var roots: Array = []
 var tufts: Array = []
+var clouds: Array = []
+var trickles: Array = []
+var trickle_timer: float = 0.0
+var bursts: Array = []
+var gulp_t: float = 0.0
 var pit_poly: PackedVector2Array
+var backdrop
+## 0 = midday, 1 = night: the sky moves toward day_target as the waves go on.
+var day_now: float = 0.0
+var day_target: float = 0.0
 
 # --- Clamp and drag -----------------------------------------------------
 var clamped = null
@@ -158,6 +166,8 @@ func _ready() -> void:
 		if a.begins_with("--shots="):
 			shots_dir = a.substr(8)
 	pit_poly = Pit.pit_polygon()
+	backdrop = Backdrop.new()
+	add_child(backdrop)
 	_make_decor()
 	settings = Settings.new()
 	settings.load_settings()
@@ -218,26 +228,16 @@ func _notification(what: int) -> void:
 
 
 func _make_decor() -> void:
-	for i in 22:
-		var p := Vector2(randf_range(10.0, Pit.W - 10.0), randf_range(Pit.SURFACE_Y + 40.0, Pit.H - 120.0))
-		if Geometry2D.is_point_in_polygon(p, pit_poly):
-			continue
-		pebbles.append({"p": p, "r": randf_range(5.0, 15.0), "c": Color(0.35, 0.31, 0.27).lerp(Color(0.5, 0.46, 0.4), randf())})
+	var tx := -10.0
+	while tx < Pit.W + 10.0:
+		if tx < Pit.RIM_L.x - 4.0 or tx > Pit.RIM_R.x + 4.0:
+			var shade: float = randf()
+			tufts.append({"x": tx, "h": randf_range(9.0, 26.0), "lean": randf_range(-4.0, 4.0),
+				"c": Color(0.26, 0.45, 0.16).lerp(Color(0.5, 0.68, 0.28), shade), "ph": randf() * TAU,
+				"flower": randf() < 0.07})
+		tx += randf_range(4.0, 9.0)
 	for i in 4:
-		var x: float = [40.0, 150.0, 560.0, 690.0][i] + randf_range(-20.0, 20.0)
-		var pts := PackedVector2Array()
-		var y: float = Pit.SURFACE_Y
-		var px := x
-		for k in 9:
-			pts.append(Vector2(px, y))
-			y += randf_range(40.0, 75.0)
-			px += randf_range(-22.0, 22.0)
-		roots.append(pts)
-	var tx := 0.0
-	while tx < Pit.W:
-		if tx < Pit.RIM_L.x - 6.0 or tx > Pit.RIM_R.x + 6.0:
-			tufts.append(Vector2(tx, randf_range(10.0, 24.0)))
-		tx += randf_range(7.0, 14.0)
+		clouds.append({"x": randf_range(0.0, Pit.W), "y": randf_range(70.0, 300.0), "s": randf_range(0.7, 1.4), "v": randf_range(6.0, 14.0)})
 
 
 # ======================================================================
@@ -250,6 +250,7 @@ func _start_wave(i: int) -> void:
 	if autoplay:
 		print("AUTOPLAY wave %d start, hp %d, eaten %d, escaped %d, perks %s" % [i + 1, hp, eaten_count, escaped_count, str(perks_taken)])
 	var w: Dictionary = WAVES[i]
+	day_target = 0.95 * float(i) / float(maxi(WAVES.size() - 1, 1))
 	banner_timer = 4.5 if i == 0 else 3.5
 	hud.show_banner("Wave %d" % (i + 1), String(w["tip"]))
 	spawn_queue.clear()
@@ -326,6 +327,9 @@ func _process(delta: float) -> void:
 			pass
 	if phase != Phase.DRAFT and phase != Phase.PAUSED:
 		_update_fx(delta)
+	if absf(day_now - day_target) > 0.0005:
+		day_now = move_toward(day_now, day_target, delta * 0.08)
+		backdrop.set_day(day_now)
 	if shake > 0.1 and settings.screen_shake:
 		position = Vector2(randf_range(-shake, shake), randf_range(-shake, shake))
 	else:
@@ -456,6 +460,29 @@ func _update_play(delta: float) -> void:
 
 func _update_fx(delta: float) -> void:
 	shake = maxf(0.0, shake - 40.0 * delta)
+	gulp_t = maxf(0.0, gulp_t - delta)
+	for cl in clouds:
+		cl["x"] = float(cl["x"]) + float(cl["v"]) * delta
+		if float(cl["x"]) > Pit.W + 160.0:
+			cl["x"] = -160.0
+			cl["y"] = randf_range(70.0, 300.0)
+	for i in range(bursts.size() - 1, -1, -1):
+		bursts[i]["life"] = float(bursts[i]["life"]) - delta
+		if float(bursts[i]["life"]) <= 0.0:
+			bursts.remove_at(i)
+	# loose sand trickles down the slopes now and then, and behind sliding bugs
+	trickle_timer -= delta
+	if trickle_timer <= 0.0:
+		trickle_timer = randf_range(0.12, 0.35)
+		trickles.append({"side": -1 if randf() < 0.5 else 1, "t": randf_range(0.0, 0.3), "v": randf_range(0.25, 0.5), "o": randf_range(-2.0, 2.0)})
+	for b in bugs:
+		if b.state == Bug.State.SLIDE and randf() < 0.5:
+			trickles.append({"side": b.side, "t": b.t, "v": randf_range(0.6, 1.0), "o": randf_range(-3.0, 3.0)})
+	for i in range(trickles.size() - 1, -1, -1):
+		trickles[i]["t"] = float(trickles[i]["t"]) + float(trickles[i]["v"]) * delta
+		trickles[i]["v"] = float(trickles[i]["v"]) + 0.4 * delta
+		if float(trickles[i]["t"]) >= 0.97:
+			trickles.remove_at(i)
 	antenna_glow = maxf(0.0, antenna_glow - 2.5 * delta)
 	damage_flash = maxf(0.0, damage_flash - delta)
 	var target_hunker: float = 1.0 if hunker_timer > 0.0 else 0.0
@@ -669,6 +696,7 @@ func _resolve_flick(h: Dictionary) -> void:
 	var target = h["target"]
 	var power: int = int(h.get("power", 1))
 	audio.play("sand_hit", 0.12)
+	_burst(h["land"], Color(0.98, 0.9, 0.7) if power == 1 else Color(0.75, 1.0, 0.4), 22.0, 6)
 	if _has("landslide") and count % 4 == 0:
 		_popup(Vector2(360, Pit.SURFACE_Y + 60), "Landslide!", Color(1.0, 0.85, 0.5))
 		audio.play("loose", 0.05, 0.8, 3.0)
@@ -699,6 +727,7 @@ func _resolve_flick(h: Dictionary) -> void:
 
 func _on_knocked(b) -> void:
 	_popup(b.position() + Vector2(0, -40), "Loose!", Color(1.0, 0.9, 0.5))
+	_burst(b.position() + Vector2(0, -8), Color(1.0, 0.92, 0.55), 38.0, 10)
 	audio.play("loose", 0.1, 1.0 if b.kind == Bug.Kind.SUGAR else 0.85)
 	if b.kind == Bug.Kind.PILL:
 		audio.play("curl", 0.06)
@@ -744,6 +773,7 @@ func _try_clamp() -> void:
 		return
 	_vibrate(45)
 	audio.play("snap", 0.06, 1.0 if best.kind == Bug.Kind.SUGAR else 0.88)
+	_burst(_mandible_tip(), Color(1, 1, 1), 34.0, 8)
 	if best.kind == Bug.Kind.SPIDER and best.state == Bug.State.CROUCH:
 		_popup(best.position() + Vector2(0, -50), "Got it first!", Color(0.7, 1.0, 0.6))
 	shake = maxf(shake, 5.0)
@@ -788,6 +818,7 @@ func _crack_tap() -> void:
 		_count_event("shell_cracked")
 		b.cracked = true
 		drag_break = 0.0
+		_burst(_mandible_tip(), Color(0.85, 0.88, 0.95), 46.0, 12)
 		audio.play("shell_break", 0.05)
 		_vibrate(50)
 		shake = maxf(shake, 7.0)
@@ -878,6 +909,8 @@ func _eat(b) -> void:
 		overheat_timer = 0.0
 		hp = mini(max_hp, hp + 1)
 	_popup(Pit.VERTEX + Vector2(0, -80), "+%d biomass" % bio, Color(0.6, 1.0, 0.5))
+	_burst(_mandible_tip() + Vector2(0, 20), Color(0.6, 1.0, 0.5), 50.0, 12)
+	gulp_t = 0.35
 	audio.play("gulp", 0.06, 1.0 if b.kind == Bug.Kind.SUGAR else 0.8)
 	_vibrate(60)
 	_add_biomass(bio)
@@ -927,6 +960,7 @@ func _damage(n: int) -> void:
 	audio.play("hurt", 0.05)
 	_vibrate(150)
 	_popup(Pit.VERTEX + Vector2(0, -150), "-%d HP" % n, Color(1.0, 0.3, 0.3))
+	_burst(Pit.VERTEX + Vector2(0, -10), Color(1.0, 0.35, 0.3), 70.0, 12)
 	if hp <= 0:
 		hp = 0
 		_finish(false)
@@ -955,6 +989,7 @@ func _acid_spray(b) -> void:
 	b.turn_timer = minf(b.turn_timer, 0.4)
 	audio.play("acid", 0.05)
 	var from: Vector2 = b.position() + Vector2(0, -10)
+	_burst(from, Color(0.75, 1.0, 0.3), 30.0, 8)
 	for k in 14:
 		var dest: Vector2 = Pit.VERTEX + Vector2(randf_range(-30, 30), randf_range(-50, -10))
 		var v: Vector2 = (dest - from) / 0.35 - Vector2(0, 1800.0) * 0.35 * 0.5
@@ -1101,6 +1136,15 @@ func _popup(p: Vector2, text: String, col: Color) -> void:
 	popups.append({"p": p, "text": text, "c": col, "life": 1.2})
 
 
+## A quick ring with flying shards, for hits, snaps, eating and damage.
+func _burst(p: Vector2, col: Color, size: float, shards: int) -> void:
+	var dirs: Array = []
+	for k in shards:
+		var a: float = TAU * float(k) / float(shards) + randf_range(-0.3, 0.3)
+		dirs.append(Vector2(cos(a), sin(a)) * randf_range(0.6, 1.0))
+	bursts.append({"p": p, "c": col, "s": size, "life": 0.35, "max": 0.35, "dirs": dirs})
+
+
 func _vibrate(ms: int) -> void:
 	if ms > 0 and settings.vibration:
 		Input.vibrate_handheld(ms)
@@ -1122,63 +1166,82 @@ func _draw() -> void:
 	var W: float = Pit.W
 	var H: float = Pit.H
 	var sy: float = Pit.SURFACE_Y
-	# sky
-	draw_polygon(PackedVector2Array([Vector2(-40, -40), Vector2(W + 40, -40), Vector2(W + 40, sy), Vector2(-40, sy)]),
-		PackedColorArray([Color(0.42, 0.62, 0.78), Color(0.42, 0.62, 0.78), Color(0.93, 0.82, 0.62), Color(0.93, 0.82, 0.62)]))
-	draw_circle(Vector2(590, 120), 46.0, Color(1.0, 0.93, 0.7, 0.9))
-	# soil with depth bands
-	draw_polygon(PackedVector2Array([Vector2(-40, sy), Vector2(W + 40, sy), Vector2(W + 40, H + 800), Vector2(-40, H + 800)]),
-		PackedColorArray([Color(0.50, 0.37, 0.24), Color(0.50, 0.37, 0.24), Color(0.20, 0.13, 0.08), Color(0.20, 0.13, 0.08)]))
-	for r in roots:
-		draw_polyline(r, Color(0.33, 0.22, 0.13), 5.0)
-	for pb in pebbles:
-		draw_circle(pb["p"], pb["r"], pb["c"])
+	var night: float = clampf((day_now - 0.6) / 0.4, 0.0, 1.0)
+	# clouds drifting across the sky
+	var cloud_c := Color(1, 1, 1, 0.55).lerp(Color(0.95, 0.6, 0.55, 0.45), clampf(day_now * 1.4, 0.0, 1.0)).lerp(Color(0.4, 0.4, 0.6, 0.25), night)
+	for cl in clouds:
+		var cp := Vector2(float(cl["x"]), float(cl["y"]))
+		var cs: float = cl["s"]
+		for k in 5:
+			var off := Vector2((k - 2) * 26.0 * cs, -absf(k - 2.0) * -6.0 * cs - (14.0 * cs if k == 2 else 0.0))
+			draw_circle(cp + off, (24.0 - absf(k - 2.0) * 4.0) * cs, cloud_c)
 	# ripples through the soil
 	for rp in ripples:
 		var a: float = 1.0 - float(rp["r"]) / float(rp["max"])
 		var c: Color = rp["c"]
 		c.a = clampf(a, 0.0, 1.0) * 0.85
+		var glow: Color = c
+		glow.a *= 0.25
+		_draw_soil_ring(rp["o"], float(rp["r"]), glow, float(rp["w"]) * 3.0)
 		_draw_soil_ring(rp["o"], float(rp["r"]), c, float(rp["w"]))
-	# the funnel: open air plus loose sand on each slope
-	draw_colored_polygon(pit_poly, Color(0.30, 0.24, 0.18))
-	var shade := PackedVector2Array([Pit.RIM_L, Pit.RIM_R, Pit.VERTEX])
-	draw_polygon(shade, PackedColorArray([Color(0.62, 0.52, 0.38, 0.5), Color(0.62, 0.52, 0.38, 0.5), Color(0.2, 0.15, 0.1, 0.4)]))
-	var sand := Color(0.86, 0.74, 0.52)
-	draw_line(Pit.RIM_L, Pit.VERTEX, sand, 12.0)
-	draw_line(Pit.RIM_R, Pit.VERTEX, sand, 12.0)
-	# strike zone hint
-	var zl: Vector2 = Pit.slope_point(-1, Pit.STRIKE_T)
-	var zr: Vector2 = Pit.slope_point(1, Pit.STRIKE_T)
-	draw_line(zl, Pit.VERTEX, Color(0.95, 0.6, 0.35, 0.55), 12.0)
-	draw_line(zr, Pit.VERTEX, Color(0.95, 0.6, 0.35, 0.55), 12.0)
-	# grass line
-	draw_line(Vector2(-40, sy), Pit.RIM_L, Color(0.36, 0.55, 0.22), 8.0)
-	draw_line(Pit.RIM_R, Vector2(W + 40, sy), Color(0.36, 0.55, 0.22), 8.0)
+	# sand trickling down the slopes
+	for tr in trickles:
+		var tp: Vector2 = Pit.slope_point(int(tr["side"]), float(tr["t"])) + Vector2(float(tr["o"]), -3.0)
+		draw_circle(tp, 1.8, Color(0.98, 0.9, 0.7, 0.85))
+	# grass blades swaying in the wind
 	for tf in tufts:
-		var tv: Vector2 = tf
-		draw_line(Vector2(tv.x, sy), Vector2(tv.x - 3.0, sy - tv.y), Color(0.3, 0.5, 0.18), 2.0)
-		draw_line(Vector2(tv.x, sy), Vector2(tv.x + 4.0, sy - tv.y * 0.7), Color(0.38, 0.6, 0.24), 2.0)
+		var bx: float = tf["x"]
+		var hh: float = tf["h"]
+		var sway: float = sin(time * 1.7 + float(tf["ph"])) * 3.0 + float(tf["lean"])
+		var gc: Color = (tf["c"] as Color).lerp(Color(0.1, 0.14, 0.12), night * 0.7)
+		draw_line(Vector2(bx, sy), Vector2(bx + sway, sy - hh), gc, 2.0)
+		draw_line(Vector2(bx + 2.0, sy), Vector2(bx + 2.0 + sway * 1.3 + 3.0, sy - hh * 0.65), gc.lightened(0.12), 1.6)
+		if tf["flower"]:
+			draw_circle(Vector2(bx + sway, sy - hh), 3.2, Color(1.0, 0.9, 0.35).lerp(Color(0.5, 0.45, 0.4), night * 0.6))
 	# bird shadow
 	if not bird.is_empty():
 		_draw_bird_shadow()
-	# bugs
+	# bugs, each with a soft contact shadow
 	for b in bugs:
 		if b == clamped:
 			continue
-		b.draw(self, b.position(), b.heading())
+		var bp: Vector2 = b.position()
+		var ground: Vector2 = bp + Vector2(0, b.hop_h)
+		var lift: float = clampf(b.hop_h / 60.0, 0.0, 1.0)
+		var rot: float = 0.0 if (b.state == Bug.State.APPROACH or b.state == Bug.State.LEAVE) else Pit.slope_angle(b.side)
+		if b.side > 0 and rot != 0.0:
+			rot += PI
+		draw_set_transform(ground + Vector2(0, 2), rot, Vector2(16.0 * b.scale_factor() * (1.0 - lift * 0.4), 4.0))
+		draw_circle(Vector2.ZERO, 1.0, Color(0, 0, 0, 0.28 * (1.0 - lift * 0.6)))
+		draw_set_transform(Vector2.ZERO, 0.0, Vector2.ONE)
+		b.draw(self, bp, b.heading())
 	# larva and the clamped bug
 	_draw_larva()
 	# sand grains
 	for g in grains:
-		draw_circle(g["p"], 2.6, g.get("c", Color(0.93, 0.82, 0.58)))
+		var gcol: Color = g.get("c", Color(0.93, 0.82, 0.58))
+		draw_circle(g["p"], 3.0, Color(gcol.darkened(0.45), 0.5))
+		draw_circle(g["p"], 2.2, gcol)
+	# hit bursts
+	for bs in bursts:
+		var k: float = 1.0 - float(bs["life"]) / float(bs["max"])
+		var bc: Color = bs["c"]
+		var size: float = bs["s"]
+		draw_arc(bs["p"], size * (0.3 + 0.7 * k), 0.0, TAU, 28, Color(bc, (1.0 - k) * 0.8), 4.0 * (1.0 - k) + 1.0)
+		for dvec in bs["dirs"]:
+			var dv: Vector2 = dvec
+			var a: Vector2 = bs["p"] + dv * size * (0.3 + 0.9 * k)
+			draw_line(a, a + dv * 9.0 * (1.0 - k), Color(bc, 1.0 - k), 3.0)
 	# Echolocation: name the bugs that are still on their way
 	if _has("echo"):
 		var efont: Font = ThemeDB.fallback_font
+		var stack := {-1: 0, 1: 0}
 		for b in bugs:
 			if b.state != Bug.State.APPROACH:
 				continue
-			var ex: float = clampf(b.x, 70.0, Pit.W - 70.0)
-			var ep := Vector2(ex - 100.0, Pit.SURFACE_Y - 40.0)
+			var ex: float = clampf(b.x, 80.0, Pit.W - 80.0)
+			var ep := Vector2(ex - 100.0, Pit.SURFACE_Y - 40.0 - 24.0 * float(stack[b.side]))
+			stack[b.side] = int(stack[b.side]) + 1
 			draw_string_outline(efont, ep, b.bug_name(), HORIZONTAL_ALIGNMENT_CENTER, 200.0, 20, 5, Color(0, 0, 0, 0.8))
 			draw_string(efont, ep, b.bug_name(), HORIZONTAL_ALIGNMENT_CENTER, 200.0, 20, Color(0.9, 0.95, 1.0))
 	# dust above the rim
@@ -1186,11 +1249,15 @@ func _draw() -> void:
 		var life: float = float(d["life"]) / float(d["max"])
 		var size: float = float(d["size"])
 		var dy: float = (1.0 - life) * 40.0
-		var col := Color(0.88, 0.78, 0.6, 0.55 * life)
 		var x: float = d["x"]
-		draw_circle(Vector2(x, sy - 14.0 - dy), size * 0.6, col)
-		draw_circle(Vector2(x - size * 0.5, sy - 6.0 - dy * 0.7), size * 0.45, col)
-		draw_circle(Vector2(x + size * 0.5, sy - 8.0 - dy * 0.8), size * 0.5, col)
+		var grow: float = 1.0 + (1.0 - life) * 0.5
+		for layer in 2:
+			var lc := Color(0.9, 0.8, 0.62, (0.28 if layer == 0 else 0.42) * life)
+			var ls: float = size * grow * (1.25 if layer == 0 else 1.0)
+			draw_circle(Vector2(x, sy - 14.0 - dy), ls * 0.6, lc)
+			draw_circle(Vector2(x - ls * 0.55, sy - 6.0 - dy * 0.7), ls * 0.45, lc)
+			draw_circle(Vector2(x + ls * 0.5, sy - 8.0 - dy * 0.8), ls * 0.5, lc)
+			draw_circle(Vector2(x + ls * 0.15, sy - 26.0 - dy * 1.2), ls * 0.35, lc)
 	# bird beak strike
 	if not bird.is_empty():
 		_draw_bird_beak()
@@ -1203,10 +1270,29 @@ func _draw() -> void:
 		var pc: Color = p["c"]
 		pc.a = clampf(float(p["life"]) / 0.4, 0.0, 1.0)
 		var pp: Vector2 = p["p"]
-		draw_string_outline(font, pp - Vector2(200, 0), String(p["text"]), HORIZONTAL_ALIGNMENT_CENTER, 400.0, 28, 6, Color(0, 0, 0, pc.a * 0.8))
-		draw_string(font, pp - Vector2(200, 0), String(p["text"]), HORIZONTAL_ALIGNMENT_CENTER, 400.0, 28, pc)
+		var age: float = 1.2 - float(p["life"])
+		var fs: int = 28 + int(10.0 * clampf(1.0 - age / 0.15, 0.0, 1.0))
+		draw_string_outline(font, pp - Vector2(200, 0), String(p["text"]), HORIZONTAL_ALIGNMENT_CENTER, 400.0, fs, 7, Color(0, 0, 0, pc.a * 0.8))
+		draw_string(font, pp - Vector2(200, 0), String(p["text"]), HORIZONTAL_ALIGNMENT_CENTER, 400.0, fs, pc)
+	# evening and night darken the scene a little
+	if night > 0.0:
+		draw_rect(Rect2(-40, -40, W + 80, H + 900), Color(0.05, 0.06, 0.2, 0.28 * night))
+	_draw_vignette(Color(0, 0, 0, 0.35), 90.0)
 	if damage_flash > 0.0:
-		draw_rect(Rect2(-40, -40, W + 80, H + 900), Color(0.9, 0.1, 0.05, damage_flash * 0.5))
+		_draw_vignette(Color(0.95, 0.1, 0.05, damage_flash * 1.4), 220.0)
+
+
+## Darkens the screen edges with a soft gradient frame.
+func _draw_vignette(col: Color, depth: float) -> void:
+	var W: float = Pit.W
+	var H: float = Pit.H + 400.0
+	var clear := Color(col, 0.0)
+	var o := Vector2(-40, -40)
+	var e := Vector2(W + 40, H)
+	draw_polygon(PackedVector2Array([o, Vector2(e.x, o.y), Vector2(e.x, o.y + depth), Vector2(o.x, o.y + depth)]), PackedColorArray([col, col, clear, clear]))
+	draw_polygon(PackedVector2Array([Vector2(o.x, e.y - depth), Vector2(e.x, e.y - depth), e, Vector2(o.x, e.y)]), PackedColorArray([clear, clear, col, col]))
+	draw_polygon(PackedVector2Array([o, Vector2(o.x + depth, o.y), Vector2(o.x + depth, e.y), Vector2(o.x, e.y)]), PackedColorArray([col, clear, clear, col]))
+	draw_polygon(PackedVector2Array([Vector2(e.x - depth, o.y), Vector2(e.x, o.y), e, Vector2(e.x - depth, e.y)]), PackedColorArray([clear, col, col, clear]))
 
 
 func _draw_soil_ring(center: Vector2, r: float, col: Color, width: float) -> void:
@@ -1233,45 +1319,81 @@ func _draw_larva() -> void:
 	var sink: float = hunker_amount * 46.0
 	var head: Vector2 = v + Vector2(0, 8.0 + sink)
 	var heat_t: float = clampf(heat / HEAT_CAP, 0.0, 1.0)
-	# abdomen, seen through the cutaway
-	var body_col := Color(0.55, 0.45, 0.34)
-	var body_c: Vector2 = head + Vector2(0, 62)
-	var pulse: float = 1.0 + sin(time * 3.0) * 0.03
-	_ellipse(body_c, Vector2(52, 42) * pulse, body_col)
+	# abdomen, seen through the cutaway: plump bristly segments, darker spots
+	var pulse: float = 1.0 + sin(time * 3.0) * 0.03 + gulp_t * 0.35
+	var body_c: Vector2 = head + Vector2(0, 64)
+	var seg_cols := [Color(0.5, 0.41, 0.31), Color(0.56, 0.46, 0.35), Color(0.6, 0.5, 0.38), Color(0.55, 0.45, 0.34)]
+	draw_set_transform(Vector2.ZERO, 0.0, Vector2.ONE)
+	_ellipse(body_c + Vector2(3, 5), Vector2(56, 46) * pulse, Color(0, 0, 0, 0.3))
+	for k in 4:
+		var kk: float = float(k)
+		var sc: Vector2 = body_c + Vector2(0, -26.0 + kk * 17.0)
+		var rad := Vector2(36.0 + 14.0 * sin((kk + 0.5) / 4.0 * PI), 17.0) * pulse
+		_ellipse(sc, rad, seg_cols[k])
+		_ellipse(sc + Vector2(-rad.x * 0.25, -rad.y * 0.35), Vector2(rad.x * 0.5, rad.y * 0.35), Color(1, 1, 1, 0.07))
 	draw_set_transform(Vector2.ZERO, 0.0, Vector2.ONE)
 	for k in 4:
-		var yy: float = body_c.y - 24.0 + k * 15.0
-		draw_arc(Vector2(body_c.x, yy - 30.0), 50.0, PI * 0.28, PI * 0.72, 16, Color(0.4, 0.31, 0.22), 2.0)
-	for k in 10:
-		var a: float = TAU * k / 10.0
-		var p: Vector2 = body_c + Vector2(cos(a) * 52.0, sin(a) * 42.0) * pulse
-		draw_line(p, p + Vector2(cos(a), sin(a)) * 7.0, Color(0.35, 0.27, 0.2), 1.5)
-	# head
-	_ellipse(head, Vector2(26, 17), Color(0.47, 0.37, 0.27))
+		var yy: float = body_c.y - 26.0 + k * 17.0 + 13.0
+		draw_arc(Vector2(body_c.x, yy - 46.0), 46.0 * pulse, PI * 0.25, PI * 0.75, 18, Color(0.33, 0.25, 0.18, 0.8), 2.0)
+	for k in 6:
+		var sp: Vector2 = body_c + Vector2([-24.0, 18.0, -8.0, 26.0, -30.0, 6.0][k], [-22.0, -14.0, 2.0, 10.0, 16.0, 26.0][k]) * pulse
+		draw_circle(sp, 3.2, Color(0.36, 0.27, 0.19, 0.7))
+	for k in 18:
+		var a: float = TAU * k / 18.0 + 0.1
+		var edge: Vector2 = body_c + Vector2(cos(a) * 50.0, sin(a) * 40.0) * pulse
+		var bend: float = sin(time * 2.0 + k) * 1.5
+		draw_line(edge, edge + Vector2(cos(a), sin(a)) * 8.0 + Vector2(bend, 0), Color(0.32, 0.25, 0.18), 1.4)
+	# head: broad and flat, with a darker crown and side eyes
+	_ellipse(head + Vector2(0, 2), Vector2(28, 18), Color(0.3, 0.23, 0.16))
+	_ellipse(head, Vector2(26, 16), Color(0.5, 0.39, 0.28))
+	_ellipse(head + Vector2(0, -5), Vector2(14, 7), Color(0.4, 0.3, 0.21))
+	_ellipse(head + Vector2(-6, -8), Vector2(9, 4), Color(1, 1, 1, 0.08))
 	draw_set_transform(Vector2.ZERO, 0.0, Vector2.ONE)
-	draw_circle(head + Vector2(-9, -6), 2.6, Color(0.1, 0.07, 0.05))
-	draw_circle(head + Vector2(9, -6), 2.6, Color(0.1, 0.07, 0.05))
+	for s in [-1, 1]:
+		draw_circle(head + Vector2(17.0 * s, -6), 3.4, Color(0.08, 0.05, 0.04))
+		draw_circle(head + Vector2(17.0 * s - 1.0, -7), 1.1, Color(1, 1, 1, 0.5))
 	# antennae, glowing when a ripple arrives
 	var ant_col := Color(0.4, 0.32, 0.24).lerp(Color(1.0, 0.95, 0.6), antenna_glow)
+	if antenna_glow > 0.05:
+		for s in [-1, 1]:
+			draw_circle(head + Vector2(22.0 * s, -36), 6.0 + antenna_glow * 8.0, Color(1.0, 0.95, 0.6, antenna_glow * 0.35))
 	draw_line(head + Vector2(-6, -12), head + Vector2(-22, -36), ant_col, 2.0 + antenna_glow * 2.0)
 	draw_line(head + Vector2(6, -12), head + Vector2(22, -36), ant_col, 2.0 + antenna_glow * 2.0)
-	# mandibles: cream when cool, orange when hot
+	# mandibles: cream when cool, orange when hot, green with acid
 	var m_col := Color(0.93, 0.86, 0.7).lerp(Color(1.0, 0.42, 0.08), heat_t)
 	if overheat_timer > 0.0:
 		m_col = m_col.lerp(Color(1.0, 0.2, 0.05), 0.5 + 0.5 * sin(time * 20.0))
 	elif acid_charge > 0:
 		m_col = m_col.lerp(Color(0.6, 1.0, 0.3), 0.55 + 0.25 * sin(time * 8.0))
+	if heat_t > 0.3 or overheat_timer > 0.0 or acid_charge > 0:
+		for s in [-1, 1]:
+			draw_circle(head + Vector2(s * 26.0, -34.0), 22.0, Color(m_col, 0.18))
 	var open: float = mandible_open
 	for s in [-1, 1]:
 		var a: Vector2 = head + Vector2(12.0 * s, -10.0)
 		var c: Vector2 = head + Vector2(s * (26.0 + 18.0 * open), -32.0)
 		var b: Vector2 = head + Vector2(s * (4.0 + 30.0 * open), -52.0 + 8.0 * (1.0 - open))
 		var pts := PackedVector2Array()
-		for i in 11:
-			var k: float = i / 10.0
+		for i in 13:
+			var k: float = i / 12.0
 			pts.append(a * (1.0 - k) * (1.0 - k) + c * 2.0 * (1.0 - k) * k + b * k * k)
-		draw_polyline(pts, Color(0.25, 0.17, 0.1), 9.0)
-		draw_polyline(pts, m_col, 5.5)
+		# tapering: thick at the base, sharp at the tip
+		for i in pts.size() - 1:
+			var w: float = lerpf(11.0, 3.0, float(i) / float(pts.size() - 2))
+			draw_line(pts[i], pts[i + 1], Color(0.22, 0.15, 0.09), w + 3.0)
+		for i in pts.size() - 1:
+			var w: float = lerpf(8.0, 1.6, float(i) / float(pts.size() - 2))
+			draw_line(pts[i], pts[i + 1], m_col, w)
+		# inner teeth
+		for ti in [4, 6, 8]:
+			var tp: Vector2 = pts[ti]
+			var inward := Vector2(-s, 0.0)
+			draw_line(tp, tp + inward * 6.0 + Vector2(0, 2), m_col.darkened(0.2), 2.0)
+		# highlight along the outer edge
+		var hl := PackedVector2Array()
+		for i in range(1, 10):
+			hl.append(pts[i] + Vector2(s * 1.5, -1.0))
+		draw_polyline(hl, Color(1, 1, 1, 0.35), 1.4)
 	# clamped prey, pulled under as the drag fills
 	if clamped != null:
 		var tip: Vector2 = head + Vector2(0, -46.0 + drag_progress * 40.0)

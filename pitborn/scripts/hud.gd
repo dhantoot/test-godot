@@ -16,6 +16,7 @@ var bar: ProgressBar
 var help_label: Label
 var banner_label: Label
 var banner_sub: Label
+var banner_panel: Panel
 var draft_layer: ColorRect
 var draft_box: VBoxContainer
 var result_layer: ColorRect
@@ -39,6 +40,7 @@ func _ready() -> void:
 	root = Control.new()
 	root.set_anchors_preset(Control.PRESET_FULL_RECT)
 	root.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	root.theme = _make_theme()
 	add_child(root)
 
 	bar = ProgressBar.new()
@@ -49,11 +51,15 @@ func _ready() -> void:
 	bar.max_value = 1.0
 	bar.mouse_filter = Control.MOUSE_FILTER_IGNORE
 	var bg := StyleBoxFlat.new()
-	bg.bg_color = Color(0.1, 0.08, 0.06, 0.7)
-	bg.set_corner_radius_all(6)
+	bg.bg_color = Color(0.1, 0.08, 0.06, 0.75)
+	bg.set_corner_radius_all(11)
+	bg.set_border_width_all(2)
+	bg.border_color = Color(0.92, 0.8, 0.55, 0.6)
 	var fill := StyleBoxFlat.new()
 	fill.bg_color = Color(0.55, 0.85, 0.35)
-	fill.set_corner_radius_all(6)
+	fill.set_corner_radius_all(11)
+	fill.border_width_top = 6
+	fill.border_color = Color(0.75, 0.97, 0.55)
 	bar.add_theme_stylebox_override("background", bg)
 	bar.add_theme_stylebox_override("fill", fill)
 	root.add_child(bar)
@@ -73,7 +79,20 @@ func _ready() -> void:
 	help_label.text = "Swipe up: flick sand  |  Hold: clamp, then drag down and steer  |  Double-tap: hide\nKeys: A / D flick, Space hide"
 	help_label.modulate = Color(1, 1, 1, 0.75)
 
+	banner_panel = Panel.new()
+	banner_panel.position = Vector2(30, 540)
+	banner_panel.size = Vector2(660, 330)
+	banner_panel.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	var bp := StyleBoxFlat.new()
+	bp.bg_color = Color(0.08, 0.06, 0.04, 0.62)
+	bp.set_corner_radius_all(26)
+	bp.set_border_width_all(3)
+	bp.border_color = Color(0.92, 0.78, 0.5, 0.7)
+	banner_panel.add_theme_stylebox_override("panel", bp)
+	banner_panel.visible = false
+	root.add_child(banner_panel)
 	banner_label = _label(Vector2(0, 560), Vector2(720, 80), 64, HORIZONTAL_ALIGNMENT_CENTER)
+	banner_label.add_theme_color_override("font_color", Color(1.0, 0.86, 0.55))
 	banner_sub = _label(Vector2(50, 650), Vector2(620, 200), 28, HORIZONTAL_ALIGNMENT_CENTER)
 	banner_sub.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
 
@@ -266,9 +285,47 @@ func _label(pos: Vector2, size: Vector2, font_size: int, align: HorizontalAlignm
 	return l
 
 
+## Sandy, rounded buttons and panels for every menu.
+func _make_theme() -> Theme:
+	var th := Theme.new()
+	var cream := Color(1.0, 0.94, 0.8)
+	th.set_color("font_color", "Button", cream)
+	th.set_color("font_hover_color", "Button", Color(1, 1, 1))
+	th.set_color("font_pressed_color", "Button", Color(1.0, 0.85, 0.5))
+	th.set_color("font_color", "CheckButton", cream)
+	th.set_color("font_color", "Label", cream)
+	th.set_stylebox("normal", "Button", _box(Color(0.24, 0.17, 0.1, 0.94), Color(0.9, 0.72, 0.45)))
+	th.set_stylebox("hover", "Button", _box(Color(0.32, 0.23, 0.14, 0.96), Color(1.0, 0.82, 0.55)))
+	th.set_stylebox("pressed", "Button", _box(Color(0.45, 0.31, 0.16, 0.98), Color(1.0, 0.9, 0.6)))
+	th.set_stylebox("focus", "Button", StyleBoxEmpty.new())
+	th.set_stylebox("normal", "OptionButton", _box(Color(0.24, 0.17, 0.1, 0.94), Color(0.9, 0.72, 0.45)))
+	th.set_stylebox("hover", "OptionButton", _box(Color(0.32, 0.23, 0.14, 0.96), Color(1.0, 0.82, 0.55)))
+	th.set_stylebox("pressed", "OptionButton", _box(Color(0.45, 0.31, 0.16, 0.98), Color(1.0, 0.9, 0.6)))
+	th.set_stylebox("normal", "CheckButton", StyleBoxEmpty.new())
+	th.set_stylebox("hover", "CheckButton", StyleBoxEmpty.new())
+	th.set_stylebox("pressed", "CheckButton", StyleBoxEmpty.new())
+	return th
+
+
+func _box(bg: Color, border: Color) -> StyleBoxFlat:
+	var b := StyleBoxFlat.new()
+	b.bg_color = bg
+	b.border_color = border
+	b.set_border_width_all(3)
+	b.set_corner_radius_all(18)
+	b.content_margin_left = 18
+	b.content_margin_right = 18
+	b.content_margin_top = 10
+	b.content_margin_bottom = 10
+	b.shadow_color = Color(0, 0, 0, 0.35)
+	b.shadow_size = 6
+	b.shadow_offset = Vector2(0, 3)
+	return b
+
+
 func _dim_layer() -> ColorRect:
 	var c := ColorRect.new()
-	c.color = Color(0, 0, 0, 0.72)
+	c.color = Color(0.04, 0.03, 0.02, 0.78)
 	c.set_anchors_preset(Control.PRESET_FULL_RECT)
 	c.mouse_filter = Control.MOUSE_FILTER_STOP
 	c.visible = false
@@ -290,11 +347,13 @@ func show_banner(title: String, sub: String) -> void:
 	banner_sub.text = sub
 	banner_label.visible = true
 	banner_sub.visible = true
+	banner_panel.visible = true
 
 
 func hide_banner() -> void:
 	banner_label.visible = false
 	banner_sub.visible = false
+	banner_panel.visible = false
 
 
 func show_draft(options: Array) -> void:
@@ -308,8 +367,9 @@ func show_draft(options: Array) -> void:
 	for p in options:
 		var b := Button.new()
 		b.text = "%s\n%s" % [p["name"], p["desc"]]
-		b.custom_minimum_size = Vector2(620, 140)
+		b.custom_minimum_size = Vector2(620, 150)
 		b.add_theme_font_size_override("font_size", 26)
+		b.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
 		b.focus_mode = Control.FOCUS_NONE
 		b.pressed.connect(_on_perk_button.bind(String(p["id"])))
 		draft_box.add_child(b)

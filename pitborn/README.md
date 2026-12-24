@@ -3,7 +3,8 @@
 A portrait (9:16) one-thumb ambush game. You are an antlion larva at the
 bottom of a sand pit: feel ripples, flick sand to knock ants loose, clamp
 them at the bottom and drag them under, and hide when a bird comes.
-Everything is drawn in code with placeholder shapes; no assets.
+Everything is drawn in code; no image assets. The sky moves from midday to
+night over the 8 waves.
 
 This folder is its own Godot project, separate from the block sandbox at the
 repo root.
@@ -72,7 +73,8 @@ a real window, not `--headless`).
 
 ## Files
 
-- `scripts/game.gd`: game loop, input, larva, bird, drawing. Tuning constants at the top.
+- `scripts/game.gd`: game loop, input, larva, bird, moving effects. Tuning constants at the top.
+- `scripts/backdrop.gd`: the still scene (sky and day-to-night colours, hills, soil layers, roots, pebbles, the funnel). It only redraws when the time of day changes.
 - `scripts/bug.gd`: every bug's numbers (the `STATS` table), movement, grip and drawing.
 - `scripts/pit.gd`: pit geometry.
 - `scripts/perks.gd`: the 11 perks.
