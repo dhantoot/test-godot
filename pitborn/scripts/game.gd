@@ -1,6 +1,7 @@
 extends Node2D
-## PITBORN first playable slice: one pit, the larva's four actions,
-## two ant types, the bird hazard, waves 1-3 and the perk draft.
+## PITBORN: one pit, the larva's four actions, five prey types
+## (two ants, Pill Bug, Bombardier Beetle, Jumping Spider), the bird hazard,
+## eight waves and the perk draft.
 ## Everything is drawn with primitives in _draw(), no assets needed.
 
 const Pit = preload("res://scripts/pit.gd")
@@ -30,21 +31,36 @@ const DUST_DRAG := 1.2
 const BIRD_WARN := 1.6
 const BIRD_COOLDOWN := 6.0
 const ALARM_DELAY := 10.0
-const DRAG_RATE_SUGAR := 0.55
-const DRAG_RATE_CARPENTER := 0.32
+## Pill Bug: taps needed to crack its shell once clamped (3 with Molten Grit).
+const CRACK_TAPS := 6
+const CRACK_TAPS_MOLTEN := 3
+## How fast a curled Pill Bug wriggles free while you tap.
+const CRACK_BREAK_RATE := 0.3
+## Bombardier Beetle: strong flicks (2 grip each) you get from eating one.
+const ACID_FLICKS := 3
 const DRAG_STEER_BONUS := 1.8
 const DRAG_STEER_WRONG := 0.25
 const DRAG_BREAK_RATE := 0.5
 const SURVIVAL_BONUS := 5
-const BAR_GOALS := [40, 80, 120, 160, 200]
+const BAR_GOALS := [40, 80, 120, 160, 200, 240, 280, 320, 360, 400, 440]
 
 const WAVES := [
-	{"sugar": 5, "carpenter": 0, "birds": 0, "gap": 2.6,
+	{"sugar": 5, "gap": 2.6,
 		"tip": "Feel the ripples. Swipe up to flick sand at an ant on the slope. When it slides to the bottom, press and hold to clamp, then drag down and steer to the arrow's side."},
-	{"sugar": 6, "carpenter": 2, "birds": 1, "gap": 2.3,
+	{"sugar": 5, "pill": 2, "gap": 2.6,
+		"tip": "Pill Bugs rumble in slowly. One flick curls them into a ball that rolls down to you. Clamp it, then tap fast to crack the shell before you drag."},
+	{"sugar": 5, "carpenter": 2, "pill": 1, "birds": 1, "gap": 2.3,
 		"tip": "Carpenter Ants need 2 quick flicks. A bird pecks only if dust is up: stop flicking or double-tap to hide."},
-	{"sugar": 6, "carpenter": 4, "birds": 2, "gap": 2.0,
+	{"sugar": 4, "carpenter": 2, "beetle": 2, "birds": 1, "gap": 2.3,
+		"tip": "Bombardier Beetles turn their glowing tail toward you. Flick them only while the tail is dark, or they spray acid. Eating one gives you 3 strong flicks."},
+	{"sugar": 5, "carpenter": 3, "pill": 2, "beetle": 1, "birds": 2, "gap": 2.1,
 		"tip": "A scout that escapes comes back with 3 soldiers."},
+	{"sugar": 4, "carpenter": 2, "pill": 1, "spider": 2, "birds": 2, "gap": 2.3,
+		"tip": "Jumping Spiders hop in with heavy thuds and crouch at the bottom, eyes red, before they pounce. Clamp them while they crouch, or double-tap to hide."},
+	{"sugar": 5, "carpenter": 3, "beetle": 2, "spider": 1, "birds": 2, "gap": 2.0,
+		"tip": "Everything at once. Watch the beetles' tails and the spiders' eyes."},
+	{"sugar": 6, "carpenter": 4, "pill": 2, "beetle": 2, "spider": 2, "birds": 3, "gap": 1.8,
+		"tip": "Last wave. Survive it to clear the pit."},
 ]
 
 enum Phase { BANNER, PLAY, DRAFT, OVER, PAUSED }
@@ -58,6 +74,7 @@ var spawn_queue: Array = []
 var alarms: Array = []
 var alarm_used: bool = false
 var bugs: Array = []
+var max_hp: int = MAX_HP
 var hp: int = MAX_HP
 var heat: float = 0.0
 var overheat_timer: float = 0.0
@@ -71,6 +88,9 @@ var pending_hits: Array = []
 var bar_value: float = 0.0
 var bar_goal_index: int = 0
 var chitin: int = 0
+var amber: int = 0
+var acid_charge: int = 0
+var damage_taken: int = 0
 var eaten_count: int = 0
 var escaped_count: int = 0
 var perks_taken: Array = []
@@ -98,6 +118,11 @@ var drag_break: float = 0.0
 var drag_side: int = 1
 var drag_flip_timer: float = 0.0
 var drag_dust_timer: float = 0.0
+## Pill Bug shell taps while clamped.
+var crack_hits: int = 0
+var crack_needed: int = CRACK_TAPS
+## True once the finger holding a clamp is down; lifting it then lets go.
+var clamp_hold: bool = false
 
 # --- Pointer ------------------------------------------------------------
 var pointer_down: bool = false
@@ -115,11 +140,23 @@ var paused_from: int = Phase.PLAY
 var autoplay: bool = false
 var auto_timer: float = 0.0
 var auto_paused: bool = false
+var auto_tap_timer: float = 0.0
+## Counts of rare events in the self-play run, printed at the end.
+var auto_events: Dictionary = {}
+## With `--pounce-test` the self-play lets spiders pounce: it takes one bite, then hides from the next.
+var auto_pounce_test: bool = false
+## With `--shots=<folder>` (needs a real window) the game saves a screenshot every few seconds.
+var shots_dir: String = ""
+var shot_timer: float = 2.0
 
 
 func _ready() -> void:
 	randomize()
 	autoplay = OS.get_cmdline_user_args().has("--autoplay")
+	auto_pounce_test = OS.get_cmdline_user_args().has("--pounce-test")
+	for a in OS.get_cmdline_user_args():
+		if a.begins_with("--shots="):
+			shots_dir = a.substr(8)
 	pit_poly = Pit.pit_polygon()
 	_make_decor()
 	settings = Settings.new()
@@ -220,10 +257,11 @@ func _start_wave(i: int) -> void:
 	alarm_used = false
 	wave_time = 0.0
 	var kinds: Array = []
-	for n in int(w["sugar"]):
-		kinds.append(Bug.Kind.SUGAR)
-	for n in int(w["carpenter"]):
-		kinds.append(Bug.Kind.CARPENTER)
+	var keys := {"sugar": Bug.Kind.SUGAR, "carpenter": Bug.Kind.CARPENTER, "pill": Bug.Kind.PILL,
+		"beetle": Bug.Kind.BEETLE, "spider": Bug.Kind.SPIDER}
+	for key in keys:
+		for n in int(w.get(key, 0)):
+			kinds.append(keys[key])
 	kinds.shuffle()
 	if i == 0 and kinds.size() > 0:
 		kinds[0] = Bug.Kind.SUGAR
@@ -231,7 +269,7 @@ func _start_wave(i: int) -> void:
 	for k in kinds:
 		spawn_queue.append({"at": at, "kind": k, "side": -1 if randf() < 0.5 else 1, "bird": false, "alarm": false})
 		at += float(w["gap"]) * randf_range(0.8, 1.25)
-	for n in int(w["birds"]):
+	for n in int(w.get("birds", 0)):
 		spawn_queue.append({"at": randf_range(6.0, maxf(at, 8.0)), "bird": true})
 	_sort_queue()
 
@@ -254,12 +292,12 @@ func _finish(won: bool) -> void:
 	var perk_text := "none"
 	if names.size() > 0:
 		perk_text = ", ".join(PackedStringArray(names))
-	var body := "Bugs eaten: %d\nEscaped: %d\nChitin: %d\nWaves cleared: %d of %d\nPerks: %s" % [
-		eaten_count, escaped_count, chitin, wave_index + (1 if won else 0), WAVES.size(), perk_text]
-	hud.show_results("Slice cleared!" if won else "Eaten by the bird", body)
+	var body := "Bugs eaten: %d\nEscaped: %d\nChitin: %d    Amber: %d\nWaves cleared: %d of %d\nPerks: %s" % [
+		eaten_count, escaped_count, chitin, amber, wave_index + (1 if won else 0), WAVES.size(), perk_text]
+	hud.show_results("Pit cleared!" if won else "The larva fell", body)
 	audio.play("win" if won else "lose", 0.0)
 	if autoplay:
-		print("AUTOPLAY finished, won=%s\n%s" % [str(won), body])
+		print("AUTOPLAY finished, won=%s, damage taken %d, run time %d s, events %s\n%s" % [str(won), damage_taken, int(time), str(auto_events), body])
 	_vibrate(120)
 
 
@@ -293,7 +331,13 @@ func _process(delta: float) -> void:
 	else:
 		position = Vector2.ZERO
 	var goal: float = float(BAR_GOALS[mini(bar_goal_index, BAR_GOALS.size() - 1)])
-	hud.update_stats(hp, MAX_HP, wave_index + 1, WAVES.size(), chitin, bar_value, goal)
+	if shots_dir != "":
+		shot_timer -= delta
+		if shot_timer <= 0.0:
+			shot_timer = 1.5
+			var img: Image = get_viewport().get_texture().get_image()
+			img.save_png("%s/shot_%04d.png" % [shots_dir, int(time * 10.0)])
+	hud.update_stats(hp, max_hp, wave_index + 1, WAVES.size(), chitin, amber, bar_value, goal)
 	queue_redraw()
 
 
@@ -367,10 +411,21 @@ func _update_play(delta: float) -> void:
 			b.anim += delta
 			continue
 		var was_sliding: bool = b.state == Bug.State.SLIDE
+		var prev_state: int = b.state
 		b.update(delta, slide_mult, quick)
 		if was_sliding and b.state == Bug.State.DAZED:
 			_vibrate(20)
-		if b.state == Bug.State.APPROACH:
+		if b.kind == Bug.Kind.SPIDER:
+			if b.thud:
+				_spawn_ripple(b)
+			if b.state == Bug.State.CROUCH and prev_state != Bug.State.CROUCH:
+				audio.play("spider_warn", 0.05)
+				_vibrate(40)
+				_popup(b.position() + Vector2(0, -50), "Crouching!", Color(1.0, 0.4, 0.4))
+			if b.pounce_ready:
+				b.pounce_ready = false
+				_spider_pounce(b)
+		elif b.state == Bug.State.APPROACH:
 			b.step_timer -= delta
 			if b.step_timer <= 0.0:
 				b.step_timer = b.ripple_interval()
@@ -417,7 +472,7 @@ func _update_fx(delta: float) -> void:
 			antenna_glow = maxf(antenna_glow, float(r["glow"]))
 			_vibrate(int(r["buzz"]))
 			if r.has("sound"):
-				audio.play(String(r["sound"]), 0.12)
+				audio.play(String(r["sound"]), 0.12, float(r.get("pitch", 1.0)), float(r.get("db", 0.0)))
 		if float(r["r"]) > float(r["max"]):
 			ripples.remove_at(i)
 
@@ -495,6 +550,17 @@ func _on_key(code: int) -> void:
 func _pointer_press(pos: Vector2) -> void:
 	if pos.y < 130.0:
 		return
+	if clamped != null:
+		pointer_down = true
+		press_pos = pos
+		cur_pos = pos
+		press_time = time
+		gesture_used = true
+		if clamped.kind == Bug.Kind.PILL and not clamped.cracked:
+			_crack_tap()
+		else:
+			clamp_hold = true
+		return
 	pointer_down = true
 	press_pos = pos
 	cur_pos = pos
@@ -527,7 +593,8 @@ func _pointer_release(pos: Vector2) -> void:
 	pointer_down = false
 	cur_pos = pos
 	if clamped != null:
-		_release_clamp("Let go")
+		if clamp_hold:
+			_release_clamp("Let go")
 		return
 	if gesture_used:
 		return
@@ -553,6 +620,10 @@ func _flick(aim: int) -> void:
 	flick_count += 1
 	audio.play("flick", 0.1)
 	heat += 1.0
+	var power: int = 1
+	if acid_charge > 0:
+		acid_charge -= 1
+		power = 2
 	var target = _pick_flick_target(aim)
 	var side: int = aim
 	var land: Vector2
@@ -563,9 +634,9 @@ func _flick(aim: int) -> void:
 		if side == 0:
 			side = -1 if randf() < 0.5 else 1
 		land = Pit.slope_point(side, 0.45)
-	_spawn_grains(_mandible_tip(), land, 18)
+	_spawn_grains(_mandible_tip(), land, 18, Color(0.75, 1.0, 0.4) if power > 1 else Color(0.93, 0.82, 0.58))
 	_add_dust(Pit.rim(side).x + side * -40.0, DUST_FLICK * _dust_mult(), 42.0)
-	pending_hits.append({"at": time + FLICK_TRAVEL, "target": target, "side": side, "count": flick_count, "land": land})
+	pending_hits.append({"at": time + FLICK_TRAVEL, "target": target, "side": side, "count": flick_count, "land": land, "power": power})
 	snap_timer = maxf(snap_timer, 0.08)
 	shake = maxf(shake, 3.0)
 	_vibrate(18)
@@ -577,11 +648,14 @@ func _pick_flick_target(aim: int):
 	var best = null
 	var best_score: float = -1.0
 	for b in bugs:
-		if not b.on_slope():
+		if not b.hittable():
 			continue
 		if aim != 0 and b.side != aim:
 			continue
 		var score: float = b.t + (0.5 if b.grip < b.max_grip else 0.0)
+		if b.kind == Bug.Kind.BEETLE and b.rear_turned:
+			# a beetle with its tail up is picked only when nothing else is there
+			score -= 2.0
 		if score > best_score:
 			best_score = score
 			best = b
@@ -593,33 +667,41 @@ func _pick_flick_target(aim: int):
 func _resolve_flick(h: Dictionary) -> void:
 	var count: int = int(h["count"])
 	var target = h["target"]
+	var power: int = int(h.get("power", 1))
 	audio.play("sand_hit", 0.12)
 	if _has("landslide") and count % 4 == 0:
 		_popup(Vector2(360, Pit.SURFACE_Y + 60), "Landslide!", Color(1.0, 0.85, 0.5))
 		audio.play("loose", 0.05, 0.8, 3.0)
 		shake = maxf(shake, 9.0)
 		for b in bugs:
-			if b.on_slope():
+			if b.hittable():
 				_spawn_grains(b.position() + Vector2(0, -60), b.position(), 6)
-				if b.hit(1):
+				if b.kind == Bug.Kind.BEETLE and b.rear_turned:
+					_acid_spray(b)
+				elif b.hit(power):
 					_on_knocked(b)
 		return
 	if target == null or not bugs.has(target):
+		return
+	if target.kind == Bug.Kind.BEETLE and target.rear_turned and target.hittable():
+		_acid_spray(target)
 		return
 	if _has("static") and count % 5 == 0:
 		if target.knock_loose():
 			_popup(target.position() + Vector2(0, -40), "Zap!", Color(0.6, 0.9, 1.0))
 			_on_knocked(target)
 		return
-	if target.hit(1):
+	if target.hit(power):
 		_on_knocked(target)
-	elif target.on_slope():
+	elif target.hittable():
 		_popup(target.position() + Vector2(0, -36), "Gripping", Color(0.9, 0.9, 0.9))
 
 
 func _on_knocked(b) -> void:
 	_popup(b.position() + Vector2(0, -40), "Loose!", Color(1.0, 0.9, 0.5))
 	audio.play("loose", 0.1, 1.0 if b.kind == Bug.Kind.SUGAR else 0.85)
+	if b.kind == Bug.Kind.PILL:
+		audio.play("curl", 0.06)
 	var dir: Vector2 = (Pit.VERTEX - Pit.rim(b.side)).normalized()
 	for k in 8:
 		grains.append({"p": b.position() + Vector2(randf_range(-10, 10), -4), "v": dir * randf_range(200, 420) + Vector2(0, -200), "life": randf_range(0.3, 0.5)})
@@ -662,6 +744,8 @@ func _try_clamp() -> void:
 		return
 	_vibrate(45)
 	audio.play("snap", 0.06, 1.0 if best.kind == Bug.Kind.SUGAR else 0.88)
+	if best.kind == Bug.Kind.SPIDER and best.state == Bug.State.CROUCH:
+		_popup(best.position() + Vector2(0, -50), "Got it first!", Color(0.7, 1.0, 0.6))
 	shake = maxf(shake, 5.0)
 	if _has("serrated") and best.kind == Bug.Kind.SUGAR:
 		_popup(Pit.VERTEX + Vector2(0, -110), "Serrated!", Color(1.0, 0.4, 0.4))
@@ -669,26 +753,57 @@ func _try_clamp() -> void:
 		return
 	clamped = best
 	best.state = Bug.State.CLAMPED
+	best.hopping = false
+	best.hop_h = 0.0
 	drag_progress = 0.0
 	drag_break = 0.0
+	clamp_hold = true
+	crack_hits = 0
+	crack_needed = CRACK_TAPS_MOLTEN if _has("molten") else CRACK_TAPS
+	if best.kind == Bug.Kind.PILL:
+		best.curled = true
+		best.cracked = false
+		clamp_hold = false
+		_popup(Pit.VERTEX + Vector2(0, -110), "Tap fast to crack it!", Color(0.8, 0.9, 1.0))
 	drag_side = -1 if randf() < 0.5 else 1
 	drag_flip_timer = _flip_interval(best)
 	drag_dust_timer = 0.0
 
 
 func _flip_interval(b) -> float:
-	var base: float
-	if b.kind == Bug.Kind.SUGAR:
-		base = randf_range(0.6, 1.1)
-	else:
-		base = randf_range(0.4, 0.8)
+	var range_s: Array = b.stat("flip")
+	var base: float = randf_range(float(range_s[0]), float(range_s[1]))
 	return base * (1.4 if _has("paralytic") else 1.0)
+
+
+func _crack_tap() -> void:
+	var b = clamped
+	crack_hits += 1
+	audio.play("crack_tap", 0.1, 1.0 + 0.05 * crack_hits)
+	_vibrate(15)
+	shake = maxf(shake, 3.0)
+	b.flash = 0.12
+	_spawn_grains(_mandible_tip(), _mandible_tip() + Vector2(randf_range(-30, 30), -20), 3)
+	if crack_hits >= crack_needed:
+		_count_event("shell_cracked")
+		b.cracked = true
+		drag_break = 0.0
+		audio.play("shell_break", 0.05)
+		_vibrate(50)
+		shake = maxf(shake, 7.0)
+		_popup(Pit.VERTEX + Vector2(0, -160), "Cracked! Hold and drag", Color(1.0, 0.95, 0.6))
 
 
 func _update_drag(delta: float) -> void:
 	var b = clamped
+	if b.kind == Bug.Kind.PILL and not b.cracked:
+		# tap phase: the bug wriggles inside its shell until you crack it
+		drag_break += CRACK_BREAK_RATE * delta
+		if drag_break >= 1.0:
+			_release_clamp("Rolled free!")
+		return
 	var off: Vector2 = cur_pos - press_pos
-	var pulling: bool = off.y > 35.0
+	var pulling: bool = pointer_down and off.y > 35.0
 	var steer: int = 0
 	if absf(off.x) > 30.0:
 		steer = 1 if off.x > 0.0 else -1
@@ -696,7 +811,7 @@ func _update_drag(delta: float) -> void:
 	if drag_flip_timer <= 0.0:
 		drag_side = -drag_side
 		drag_flip_timer = _flip_interval(b)
-	var rate: float = DRAG_RATE_SUGAR if b.kind == Bug.Kind.SUGAR else DRAG_RATE_CARPENTER
+	var rate: float = float(b.stat("drag"))
 	if _has("paralytic"):
 		rate *= 1.4
 	if pulling:
@@ -727,25 +842,41 @@ func _release_clamp(msg: String) -> void:
 	clamped = null
 	if b == null:
 		return
+	clamp_hold = false
 	b.t = 0.86
-	b.state = Bug.State.CLIMB
 	b.grip = b.max_grip
 	b.flash = 0.3
+	b.curled = false
+	if b.kind == Bug.Kind.SPIDER:
+		b.leap_out()
+	else:
+		b.state = Bug.State.CLIMB
 	_popup(Pit.VERTEX + Vector2(0, -110), msg, Color(1.0, 0.7, 0.5))
 	audio.play("snap_miss", 0.1, 0.8)
 
 
 func _eat(b) -> void:
 	b.state = Bug.State.GONE
+	clamp_hold = false
 	eaten_count += 1
-	var bio: int = 10 if b.kind == Bug.Kind.SUGAR else 25
-	var chit: int = 1 if b.kind == Bug.Kind.SUGAR else 3
+	var bio: int = int(b.stat("bio"))
+	var chit: int = int(b.stat("chitin"))
 	chitin += chit
+	var amb: int = int(b.stat("amber"))
+	if amb > 0:
+		amber += amb
+		_popup(Pit.VERTEX + Vector2(0, -150), "+%d amber" % amb, Color(1.0, 0.75, 0.25))
+		audio.play("amber", 0.02)
+	_count_event("ate_" + b.bug_name())
+	if b.kind == Bug.Kind.BEETLE:
+		acid_charge = ACID_FLICKS
+		_popup(Pit.VERTEX + Vector2(0, -190), "Acid: %d strong flicks" % ACID_FLICKS, Color(0.75, 1.0, 0.4))
+		audio.play("acid_ready", 0.02)
 	heat = maxf(0.0, heat - 1.0)
 	if _has("vampiric"):
 		heat = 0.0
 		overheat_timer = 0.0
-		hp = mini(MAX_HP, hp + 1)
+		hp = mini(max_hp, hp + 1)
 	_popup(Pit.VERTEX + Vector2(0, -80), "+%d biomass" % bio, Color(0.6, 1.0, 0.5))
 	audio.play("gulp", 0.06, 1.0 if b.kind == Bug.Kind.SUGAR else 0.8)
 	_vibrate(60)
@@ -774,6 +905,9 @@ func _add_biomass(n: int) -> void:
 
 func _on_perk_chosen(id: String) -> void:
 	perks_taken.append(id)
+	if id == "carapace":
+		max_hp += 2
+		hp = mini(max_hp, hp + 2)
 	hud.hide_draft()
 	audio.play("perk_pick", 0.0)
 	pointer_down = false
@@ -783,7 +917,11 @@ func _on_perk_chosen(id: String) -> void:
 
 
 func _damage(n: int) -> void:
+	damage_taken += n
 	hp -= n
+	if autoplay:
+		# the CI self-play keeps going so every wave gets exercised
+		hp = maxi(hp, 1)
 	damage_flash = 0.45
 	shake = maxf(shake, 14.0)
 	audio.play("hurt", 0.05)
@@ -794,12 +932,62 @@ func _damage(n: int) -> void:
 		_finish(false)
 
 
+func _count_event(key: String) -> void:
+	if autoplay:
+		auto_events[key] = int(auto_events.get(key, 0)) + 1
+
+
 func _has(id: String) -> bool:
 	return perks_taken.has(id)
 
 
 func _dust_mult() -> float:
 	return 0.4 if _has("silent") else 1.0
+
+
+# ======================================================================
+# Beetle acid and spider pounce
+# ======================================================================
+
+func _acid_spray(b) -> void:
+	_count_event("acid")
+	b.flash = 0.3
+	b.turn_timer = minf(b.turn_timer, 0.4)
+	audio.play("acid", 0.05)
+	var from: Vector2 = b.position() + Vector2(0, -10)
+	for k in 14:
+		var dest: Vector2 = Pit.VERTEX + Vector2(randf_range(-30, 30), randf_range(-50, -10))
+		var v: Vector2 = (dest - from) / 0.35 - Vector2(0, 1800.0) * 0.35 * 0.5
+		grains.append({"p": from, "v": v * randf_range(0.9, 1.1), "life": 0.4, "c": Color(0.7, 1.0, 0.3)})
+	if hunker_timer > 0.0:
+		_popup(Pit.VERTEX + Vector2(0, -150), "Acid missed", Color(0.75, 1.0, 0.5))
+		return
+	if _has("molten"):
+		_popup(Pit.VERTEX + Vector2(0, -150), "Acid sizzles off", Color(0.75, 1.0, 0.5))
+		return
+	_popup(b.position() + Vector2(0, -50), "Acid spray!", Color(0.75, 1.0, 0.3))
+	_damage(1)
+
+
+func _spider_pounce(b) -> void:
+	if phase != Phase.PLAY:
+		return
+	_count_event("pounce")
+	if autoplay:
+		print("AUTOPLAY pounce at %.1f s, hunkered %s, clamping %s" % [time, str(hunker_timer > 0.0), str(clamped != null)])
+	if hunker_timer > 0.0:
+		_count_event("pounce_dodged")
+		b.land_dazed()
+		_popup(Pit.VERTEX + Vector2(0, -150), "Dodged! Clamp it now", Color(0.6, 1.0, 0.9))
+		audio.play("safe", 0.0)
+		_vibrate(40)
+		return
+	audio.play("bite", 0.05)
+	_popup(Pit.VERTEX + Vector2(0, -190), "Spider bite!", Color(1.0, 0.35, 0.35))
+	if clamped != null:
+		_release_clamp("Dropped it!")
+	_damage(1)
+	b.leap_out()
 
 
 # ======================================================================
@@ -866,19 +1054,33 @@ func _dust_active() -> bool:
 # Effects helpers
 # ======================================================================
 
+## Ripple look per kind: speed, width, colour, antenna glow, vibration ms, sound, pitch, extra dB.
+const RIPPLE_STYLE := [
+	[520.0, 2.0, Color(1.0, 0.85, 0.45), 0.55, 12, "ripple_light", 1.0, 0.0],
+	[330.0, 6.0, Color(1.0, 0.55, 0.35), 1.0, 35, "ripple_heavy", 1.0, 0.0],
+	[240.0, 4.0, Color(0.72, 0.78, 0.9), 0.45, 18, "ripple_heavy", 0.6, -7.0],
+	[450.0, 3.0, Color(0.75, 1.0, 0.45), 0.6, 15, "bubble", 1.0, 0.0],
+	[620.0, 9.0, Color(0.95, 0.45, 0.95), 1.0, 70, "spider_thud", 1.0, 0.0],
+]
+
+
 func _spawn_ripple(b) -> void:
 	var origin := Vector2(clampf(b.x, 0.0, Pit.W), Pit.SURFACE_Y + 30.0)
-	var sugar: bool = b.kind == Bug.Kind.SUGAR
+	if b.state != Bug.State.APPROACH:
+		origin = b.position()
+	var st: Array = RIPPLE_STYLE[b.kind]
 	ripples.append({
 		"o": origin, "r": 0.0,
-		"speed": 520.0 if sugar else 330.0,
-		"w": 2.0 if sugar else 6.0,
-		"c": Color(1.0, 0.85, 0.45) if sugar else Color(1.0, 0.55, 0.35),
+		"speed": st[0],
+		"w": st[1],
+		"c": st[2],
 		"max": origin.distance_to(_antenna_point()) + 40.0,
 		"hit": false,
-		"glow": 0.55 if sugar else 1.0,
-		"buzz": 12 if sugar else 35,
-		"sound": "ripple_light" if sugar else "ripple_heavy",
+		"glow": st[3],
+		"buzz": st[4],
+		"sound": st[5],
+		"pitch": st[6],
+		"db": st[7],
 	})
 
 
@@ -886,13 +1088,13 @@ func _add_dust(x: float, life: float, size: float) -> void:
 	dust.append({"x": x, "life": life, "max": life, "size": size})
 
 
-func _spawn_grains(from: Vector2, to: Vector2, n: int) -> void:
+func _spawn_grains(from: Vector2, to: Vector2, n: int, col: Color = Color(0.93, 0.82, 0.58)) -> void:
 	var travel: float = FLICK_TRAVEL
 	var g := Vector2(0, 1800.0)
 	for k in n:
 		var dest: Vector2 = to + Vector2(randf_range(-18, 18), randf_range(-10, 6))
 		var v: Vector2 = (dest - from) / travel - g * travel * 0.5
-		grains.append({"p": from + Vector2(randf_range(-6, 6), 0), "v": v * randf_range(0.92, 1.08), "life": travel + randf_range(0.05, 0.2)})
+		grains.append({"p": from + Vector2(randf_range(-6, 6), 0), "v": v * randf_range(0.92, 1.08), "life": travel + randf_range(0.05, 0.2), "c": col})
 
 
 func _popup(p: Vector2, text: String, col: Color) -> void:
@@ -968,7 +1170,17 @@ func _draw() -> void:
 	_draw_larva()
 	# sand grains
 	for g in grains:
-		draw_circle(g["p"], 2.6, Color(0.93, 0.82, 0.58))
+		draw_circle(g["p"], 2.6, g.get("c", Color(0.93, 0.82, 0.58)))
+	# Echolocation: name the bugs that are still on their way
+	if _has("echo"):
+		var efont: Font = ThemeDB.fallback_font
+		for b in bugs:
+			if b.state != Bug.State.APPROACH:
+				continue
+			var ex: float = clampf(b.x, 70.0, Pit.W - 70.0)
+			var ep := Vector2(ex - 100.0, Pit.SURFACE_Y - 40.0)
+			draw_string_outline(efont, ep, b.bug_name(), HORIZONTAL_ALIGNMENT_CENTER, 200.0, 20, 5, Color(0, 0, 0, 0.8))
+			draw_string(efont, ep, b.bug_name(), HORIZONTAL_ALIGNMENT_CENTER, 200.0, 20, Color(0.9, 0.95, 1.0))
 	# dust above the rim
 	for d in dust:
 		var life: float = float(d["life"]) / float(d["max"])
@@ -1047,6 +1259,8 @@ func _draw_larva() -> void:
 	var m_col := Color(0.93, 0.86, 0.7).lerp(Color(1.0, 0.42, 0.08), heat_t)
 	if overheat_timer > 0.0:
 		m_col = m_col.lerp(Color(1.0, 0.2, 0.05), 0.5 + 0.5 * sin(time * 20.0))
+	elif acid_charge > 0:
+		m_col = m_col.lerp(Color(0.6, 1.0, 0.3), 0.55 + 0.25 * sin(time * 8.0))
 	var open: float = mandible_open
 	for s in [-1, 1]:
 		var a: Vector2 = head + Vector2(12.0 * s, -10.0)
@@ -1121,6 +1335,16 @@ func _draw_bird_beak() -> void:
 
 func _draw_drag_ui() -> void:
 	var c: Vector2 = Pit.VERTEX + Vector2(0, 230)
+	if clamped.kind == Bug.Kind.PILL and not clamped.cracked:
+		var font0: Font = ThemeDB.fallback_font
+		for i in crack_needed:
+			var a: float = -PI * 0.5 + TAU * float(i) / float(crack_needed)
+			var on: bool = i < crack_hits
+			draw_circle(c + Vector2(cos(a), sin(a)) * 54.0, 11.0, Color(0.95, 0.9, 0.7) if on else Color(0, 0, 0, 0.5))
+		draw_arc(c, 72.0, -PI * 0.5, -PI * 0.5 + TAU * clampf(drag_break, 0.0, 1.0), 48, Color(1.0, 0.3, 0.25), 6.0)
+		draw_string_outline(font0, c + Vector2(-200, 110), "Tap fast to crack!", HORIZONTAL_ALIGNMENT_CENTER, 400.0, 26, 6, Color(0, 0, 0, 0.8))
+		draw_string(font0, c + Vector2(-200, 110), "Tap fast to crack!", HORIZONTAL_ALIGNMENT_CENTER, 400.0, 26, Color(1, 1, 1))
+		return
 	draw_arc(c, 54.0, 0.0, TAU, 48, Color(0, 0, 0, 0.5), 12.0)
 	draw_arc(c, 54.0, -PI * 0.5, -PI * 0.5 + TAU * clampf(drag_progress, 0.0, 1.0), 48, Color(0.55, 0.9, 0.4), 12.0)
 	if drag_break > 0.0:
@@ -1146,6 +1370,13 @@ func _autoplay(delta: float) -> void:
 		print("AUTOPLAY pause menu opened and closed")
 		return
 	if clamped != null:
+		if clamped.kind == Bug.Kind.PILL and not clamped.cracked:
+			auto_tap_timer -= delta
+			if auto_tap_timer <= 0.0:
+				auto_tap_timer = 0.12
+				_pointer_press(Vector2(360, 900))
+				_pointer_release(Vector2(360, 900))
+			return
 		pointer_down = true
 		cur_pos = press_pos + Vector2(60.0 * drag_side, 80.0)
 		return
@@ -1157,6 +1388,11 @@ func _autoplay(delta: float) -> void:
 		_hunker()
 		return
 	for b in bugs:
+		if auto_pounce_test and b.kind == Bug.Kind.SPIDER:
+			if b.state == Bug.State.CROUCH and int(auto_events.get("pounce", 0)) % 2 == 1 and b.timer < 0.5 and hunker_timer <= 0.0:
+				_hunker()
+				return
+			continue
 		if b.in_strike_zone():
 			pointer_down = true
 			press_pos = Vector2(360, 900)
@@ -1165,4 +1401,7 @@ func _autoplay(delta: float) -> void:
 			gesture_used = false
 			return
 	if heat < 2.0:
+		var tgt = _pick_flick_target(0)
+		if tgt != null and tgt.kind == Bug.Kind.BEETLE and tgt.rear_turned:
+			return
 		_flick(0)

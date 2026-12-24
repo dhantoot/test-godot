@@ -276,8 +276,11 @@ func _dim_layer() -> ColorRect:
 	return c
 
 
-func update_stats(hp: int, max_hp: int, wave: int, waves: int, chitin: int, bar_value: float, bar_goal: float) -> void:
-	stats_label.text = "HP %d/%d    Chitin %d" % [hp, max_hp, chitin]
+func update_stats(hp: int, max_hp: int, wave: int, waves: int, chitin: int, amber: int, bar_value: float, bar_goal: float) -> void:
+	if amber > 0:
+		stats_label.text = "HP %d/%d   Chitin %d   Amber %d" % [hp, max_hp, chitin, amber]
+	else:
+		stats_label.text = "HP %d/%d    Chitin %d" % [hp, max_hp, chitin]
 	wave_label.text = "Wave %d/%d" % [wave, waves]
 	bar.value = clampf(bar_value / maxf(bar_goal, 1.0), 0.0, 1.0)
 

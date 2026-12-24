@@ -356,6 +356,101 @@ def wind():
     return out
 
 
+# ------------------------------------------------- new bugs (Dec 24 upgrade)
+def curl():
+    """Pill Bug rolls into a ball: a quick clicky roll-up."""
+    d = 0.3
+    x = np.zeros(n_of(d))
+    for i in range(6):
+        at = 0.02 + i * 0.03
+        place(x, (osc(1800 - i * 150, 0.02, "tri") * env(0.02, 0.0005, 0.005)) * 0.6, at)
+    place(x, osc(sweep(260, 120, 0.12), 0.12) * env(0.12, 0.002, 0.05), 0.18)
+    return drive(x, 1.8)
+
+
+def crack_tap():
+    """A knock on the armored shell."""
+    d = 0.09
+    knock = osc(sweep(900, 600, d), d, "tri") * env(d, 0.0005, 0.02)
+    click = highpass(noise(d), 2500) * env(d, 0.0005, 0.004)
+    return drive(knock + click * 0.8, 2.5)
+
+
+def shell_break():
+    d = 0.5
+    x = pad(grit(0.3, 900, 0.0, 0.25, 1.2), d)
+    place(x, osc(sweep(220, 60, 0.2), 0.2) * env(0.2, 0.001, 0.07) * 1.3, 0.0)
+    place(x, highpass(noise(0.01), 2000) * 1.2, 0.0)
+    place(x, highpass(noise(0.01), 2600) * 0.9, 0.05)
+    return drive(x, 3.0)
+
+
+def bubble():
+    """Bombardier ripple: a wet bubbling pulse."""
+    d = 0.12
+    f = sweep(400, 1200, d)
+    return osc(f, d) * env(d, 0.004, 0.035)
+
+
+def acid():
+    """Boiling spray: a pop then a hiss."""
+    d = 0.7
+    pop = osc(sweep(500, 120, 0.06), 0.06) * env(0.06, 0.0005, 0.02)
+    hiss = bandpass(noise(d), 2500, 9000) * env(d, 0.01, 0.25)
+    sizzle = grit(d, 500, 0.05, 0.6, 0.9)
+    x = hiss * 1.2 + sizzle
+    place(x, pop * 1.5, 0.0)
+    return drive(x, 2.2)
+
+
+def spider_thud():
+    """A spider landing from a hop: a sharp, heavy thump."""
+    d = 0.25
+    x = osc(sweep(110, 35, d), d) * env(d, 0.001, 0.06) * 1.4
+    x += lowpass(noise(d), 400) * env(d, 0.0005, 0.02) * 0.8
+    return drive(x, 3.0)
+
+
+def spider_warn():
+    """Crouch telegraph: a dry rising rattle."""
+    d = 0.6
+    t = tt(d)
+    rattle = bandpass(noise(d), 1500, 6000) * (0.5 + 0.5 * np.sign(np.sin(2 * np.pi * sweep(18, 45, d) * t)))
+    tone = osc(sweep(300, 700, d), d, "saw") * 0.25
+    x = (rattle + lowpass(tone, 2000)) * env(d, 0.05, 0.4)
+    return drive(x, 2.0)
+
+
+def bite():
+    d = 0.35
+    x = pad(snap(True), d) * 0.8
+    place(x, osc(sweep(400, 90, 0.2), 0.2, "square") * env(0.2, 0.002, 0.07) * 0.6, 0.02)
+    place(x, lowpass(noise(0.15), 1200) * env(0.15, 0.001, 0.04), 0.0)
+    return drive(x, 3.0)
+
+
+def amber():
+    return chime(["A5", "E6", "A6"], 0.06, 0.5)
+
+
+def acid_ready():
+    return chime(["E5", "G#5", "B5"], 0.05, 0.3, "tri")
+
+
+NEW_SOUNDS = {
+    "curl": curl,
+    "crack_tap": crack_tap,
+    "shell_break": shell_break,
+    "bubble": bubble,
+    "acid": acid,
+    "spider_thud": spider_thud,
+    "spider_warn": spider_warn,
+    "bite": bite,
+    "amber": amber,
+    "acid_ready": acid_ready,
+}
+
+
 SOUNDS = {
     "flick": flick,
     "sand_hit": sand_hit,
@@ -391,3 +486,8 @@ if __name__ == "__main__":
     print("wrote music")
     save("wind", wind(), 0.7)
     print("wrote wind")
+    # New sounds use their own seed so the older files above stay identical.
+    rng = np.random.default_rng(11)
+    for name, fn in NEW_SOUNDS.items():
+        save(name, fn())
+        print("wrote", name)

@@ -26,6 +26,16 @@ const SOUNDS := {
 	"lose": preload("res://sfx/lose.wav"),
 	"escape": preload("res://sfx/escape.wav"),
 	"ui_tap": preload("res://sfx/ui_tap.wav"),
+	"curl": preload("res://sfx/curl.wav"),
+	"crack_tap": preload("res://sfx/crack_tap.wav"),
+	"shell_break": preload("res://sfx/shell_break.wav"),
+	"bubble": preload("res://sfx/bubble.wav"),
+	"acid": preload("res://sfx/acid.wav"),
+	"acid_ready": preload("res://sfx/acid_ready.wav"),
+	"spider_thud": preload("res://sfx/spider_thud.wav"),
+	"spider_warn": preload("res://sfx/spider_warn.wav"),
+	"bite": preload("res://sfx/bite.wav"),
+	"amber": preload("res://sfx/amber.wav"),
 }
 
 ## Per-sound mix in dB, so the stingers don't drown the small sounds.
@@ -36,6 +46,8 @@ const MIX := {
 	"overheat": -6.0, "too_hot": -11.0, "perk_open": -5.0, "perk_pick": -5.0,
 	"wave_start": -5.0, "wave_clear": -4.0, "win": -3.0, "lose": -3.0,
 	"escape": -6.0, "ui_tap": -10.0,
+	"curl": -6.0, "crack_tap": -6.0, "shell_break": -1.0, "bubble": -14.0, "acid": -3.0,
+	"acid_ready": -6.0, "spider_thud": -6.0, "spider_warn": -3.0, "bite": -1.0, "amber": -5.0,
 }
 
 const MUSIC := preload("res://sfx/music.wav")

@@ -1,5 +1,5 @@
 extends RefCounted
-## The perks used in the slice (a subset of the design doc's list).
+## The in-run perks (most come from the design doc's list).
 
 const LIST := [
 	{"id": "glass", "name": "Glass-Smooth Slope", "desc": "Loosened bugs slide 25% faster."},
@@ -10,6 +10,9 @@ const LIST := [
 	{"id": "vampiric", "name": "Vampiric Liquefaction", "desc": "Eating heals 1 HP and clears all heat."},
 	{"id": "silent", "name": "Silent Flick", "desc": "Flicks raise 60% less dust."},
 	{"id": "static", "name": "Static Sand", "desc": "Every 5th flick knocks its bug loose."},
+	{"id": "molten", "name": "Molten Grit", "desc": "Pill Bug shells crack in 3 taps, and beetle acid can't hurt you."},
+	{"id": "echo", "name": "Echolocation Antennae", "desc": "Bugs on their way show their name before they reach the rim."},
+	{"id": "carapace", "name": "Thick Carapace", "desc": "+2 max HP, and heal 2 now."},
 ]
 
 
